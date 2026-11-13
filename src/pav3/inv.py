@@ -514,7 +514,7 @@ def get_state_table(
 
     if diff_l > 0 or diff_r > 0:
         first_index = diff_l + 1
-        last_index = max_index - diff_l + 1
+        last_index = max_index - diff_r + 1
 
         df = (
             df

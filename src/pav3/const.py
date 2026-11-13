@@ -109,7 +109,7 @@ INV_MAX_REF_KMER_COUNT: int = 10
 """If canonical reference k-mers have a higher count than this, they are discarded"""
 
 INV_KDE_BANDWIDTH: float = 100.0
-"""Convolution KDE bandwidth for"""
+"""Convolution KDE bandwidth for KDE smoothing."""
 
 INV_KDE_TRUNC_Z: float = 3.0
 """Convolution KDE truncated normal at Z (in standard normal, scaled by bandwidth)"""
