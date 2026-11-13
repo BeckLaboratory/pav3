@@ -22,6 +22,15 @@ https://common-changelog.org/
 
 -->
 
+## Unreleased
+
+### Fixed
+- Alignment trimming chose cut-sites that maximized the alignment score removed, which kept variants (mismatches and gaps)
+  in the trimmed overlap instead of removing them. Cut-sites now minimize the score lost, so trimming removes more and
+  larger variants.
+- Alignment trimming could over-trim when an exact cut-site existed, leaving query or reference bases between the trimmed
+  records unaligned. Exact cut-sites are now always preferred.
+
 ## 3.0.1 - 2026-11-03
 
 Updating dependencies
