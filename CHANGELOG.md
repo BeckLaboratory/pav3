@@ -24,6 +24,11 @@ https://common-changelog.org/
 
 ## Unreleased
 
+### Added
+- `pav3.aligner`: a pairwise aligner (`PAVAligner`) that scores alignments with PAV's affine score model, including
+  models with any number of affine gap pieces. Global, query-global, and local modes return alignment table-compatible
+  records. Not yet used by the pipeline. Adds the `numba` dependency.
+
 ### Fixed
 - Alignment trimming chose cut-sites that maximized the alignment score removed, which kept variants (mismatches and gaps)
   in the trimmed overlap instead of removing them. Cut-sites now minimize the score lost, so trimming removes more and
