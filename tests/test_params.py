@@ -70,3 +70,14 @@ def test_merge_params_config_json():
 def test_merge_params_invalid(override):
     with pytest.raises(ValueError):
         get_merge_params('insdel', override)
+
+
+def test_lg_ref_match_prop():
+    """Default comes from the constant, values are limited to [0, 1] (0 disables, 1 requires exact matches)."""
+    assert PavParams('asm', {}).lg_ref_match_prop == const.DEFAULT_LG_REF_MATCH_PROP
+    assert PavParams('asm', {'lg_ref_match_prop': '0'}).lg_ref_match_prop == 0.0
+    assert PavParams('asm', {'lg_ref_match_prop': 1}).lg_ref_match_prop == 1.0
+
+    for val in (-0.1, 1.1):
+        with pytest.raises(ValueError):
+            _ = PavParams('asm', {'lg_ref_match_prop': val}).lg_ref_match_prop

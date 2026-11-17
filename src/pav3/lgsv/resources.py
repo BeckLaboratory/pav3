@@ -10,12 +10,12 @@ from typing import Optional, TextIO, Any
 import sys
 
 import agglovar
+from agglovar.seqmatch import MatchScoreModel
 
 from ..align.score import ScoreModel, get_score_model
 from ..align.lift import AlignLift
 from ..io import NullWriter
 from ..params import PavParams
-from ..region import Region
 from ..seq import LRUSequenceCache
 from ..kde import Kde, KdeTruncNorm
 
@@ -38,6 +38,7 @@ class CallerResources(object):
     :ivar log_file: Write log to this file. If None, discard messages.
     :ivar verbose: Print verbose messages if True.
     :ivar pav_params: PAV pipeline parameters.
+    :ivar match_model: Sequence match model for comparing unaligned query sequence to reference gaps.
     :ivar ref_fai: Reference FAI table.
     :ivar qry_fai: Query FAI table.
     :ivar align_lift: Object for lifting alignment coordinates between query and reference through the alignment.
@@ -63,6 +64,7 @@ class CallerResources(object):
     pav_params: Optional[PavParams] = field(
         default_factory=lambda: PavParams(), repr=False
     )
+    match_model: MatchScoreModel = field(default_factory=MatchScoreModel)
     align_lift: AlignLift = field(init=False)
     df_ref_fai: pl.DataFrame = field(init=False)
     df_qry_fai: pl.DataFrame = field(init=False)
@@ -142,10 +144,6 @@ class CallerResources(object):
                 'max_ref_kmer_count', 'repeat_match_prop', 'min_inv_kmer_run', 'min_qry_ref_prop'
             }:
                 del self.inv_params[key]
-
-    def seq_ref(self, region: Region) -> str:
-        """Extract reference sequence for a region."""
-        return self.cache_ref_upper.get(region.chrom, region.pos, region.end)
 
     def __repr__(self) -> str:
         """Get a string representation of this object."""

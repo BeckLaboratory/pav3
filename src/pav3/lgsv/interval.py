@@ -6,12 +6,14 @@ An anchored interval spans between two anchors and covers segmentns of aligned a
 __all__ = [
     'AnchoredInterval',
     'get_segment_table',
+    'ref_gap_match_prop',
     'gap_sum_score',
     'unaligned_switch_sum_score',
 ]
 
 from typing import Optional
 
+import Bio.Seq
 import polars as pl
 
 from .. import schema
@@ -99,6 +101,11 @@ class AnchoredInterval:
     :ivar len_ref_qryref: Distance between the anchors on the reference in query-reference-trimmed alignments. May be
         negative if reference trimming did not resolve the overlap between the anchors.
     :ivar len_qry: Distance between the anchors on the query.
+    :ivar ref_match_prop: Match proportion between the unaligned query sequence between the anchors and the reference
+        gap between them (see :func:`ref_gap_match_prop`), or None if the interval was not tested.
+    :ivar qry_matches_ref_gap: True if `ref_match_prop` is at least the "lg_ref_match_prop" parameter. The aligner split
+        one contiguous alignment into two records over sequence matching the reference, and the interval describes no
+        change.
     :ivar score_gap_sum_aligned: Gap sum score for aligned segments.
     :ivar score_gap_sum_unaligned: Gap sum score for unaligned segments.
     :ivar score_gap_sum: Gap sum score for all segments.
@@ -116,6 +123,8 @@ class AnchoredInterval:
     len_ref: int
     len_ref_qryref: int
     len_qry: int
+    ref_match_prop: Optional[float]
+    qry_matches_ref_gap: bool
 
     def __init__(
             self,
@@ -287,6 +296,21 @@ class AnchoredInterval:
         self.qryref_spans_outer_dup = (
             len(self.region_qry_qryref) == self.len_qry + self.len_outer_dup
         )
+
+        # Split alignment over sequence matching the reference
+        min_match_prop = caller_resources.pav_params.lg_ref_match_prop
+
+        self.ref_match_prop = ref_gap_match_prop(
+            region_ref=self.region_ref,
+            region_qry=self.region_qry,
+            len_ref=self.len_ref,
+            len_qry=self.len_qry,
+            seg_n_aligned=self.seg_n_aligned,
+            min_prop=min_match_prop,
+            caller_resources=caller_resources,
+        )
+
+        self.qry_matches_ref_gap = self.ref_match_prop is not None and self.ref_match_prop >= min_match_prop
 
         # Length of segments
         self.seg_len_aligned = sorted(
@@ -640,6 +664,59 @@ def get_segment_table(
         )
         .collect()
     )
+
+
+def ref_gap_match_prop(
+        region_ref: Region,
+        region_qry: Region,
+        len_ref: int,
+        len_qry: int,
+        seg_n_aligned: int,
+        min_prop: float,
+        caller_resources: CallerResources,
+) -> Optional[float]:
+    """Get the match proportion between the unaligned query sequence between two anchors and the reference gap.
+
+    Aligners sometimes split one contiguous alignment into two collinear records leaving a gap on the reference and the
+    query with the same or nearly the same sequence in both. Calling a variant over the gap produces a false complex
+    variant (DEL + unaligned query) that differs from the reference by a few bases or not at all.
+
+    Only intervals with a gap on both the reference and the query, no aligned segments between the anchors (aligned
+    segments are assumed to be placed correctly by the aligner), and gap lengths within `min_prop` of each other
+    (length of the shorter is at least `min_prop` times the longer) are tested.
+
+    Sequences are compared with the caller resources' match model
+    (:meth:`agglovar.seqmatch.MatchScoreModel.match_prop`), which aligns sequences up to its map limit (5 kbp by
+    default) and compares longer sequences by k-mer Jaccard index. If `min_prop` is 1.0 or greater, sequences are
+    compared for an exact match instead (case-insensitive), returning 1.0 for a match and 0.0 otherwise.
+
+    :param region_ref: Reference region between the anchors.
+    :param region_qry: Query region between the anchors (forward query coordinates, reverse-complemented to reference
+        orientation if `region_qry.is_rev`).
+    :param len_ref: Distance between the anchors on the reference.
+    :param len_qry: Distance between the anchors on the query.
+    :param seg_n_aligned: Number of aligned segments between the anchors.
+    :param min_prop: Minimum match proportion (parameter "lg_ref_match_prop"). If 0.0 or less, the check is disabled.
+    :param caller_resources: Caller resources with reference and query sequence caches and the match model.
+
+    :returns: Match proportion, or None if the interval was not tested.
+    """
+    if min_prop <= 0.0 or len_ref <= 0 or len_qry <= 0 or seg_n_aligned > 0:
+        return None
+
+    if min(len_ref, len_qry) / max(len_ref, len_qry) < min_prop:
+        return None
+
+    seq_ref = caller_resources.cache_ref[region_ref.chrom][region_ref.pos:region_ref.pos + len_ref]
+    seq_qry = caller_resources.cache_qry[region_qry.chrom][region_qry.pos:region_qry.end]
+
+    if region_qry.is_rev:
+        seq_qry = str(Bio.Seq.Seq(seq_qry).reverse_complement())
+
+    if min_prop >= 1.0:
+        return 1.0 if seq_ref.upper() == seq_qry.upper() else 0.0
+
+    return float(caller_resources.match_model.match_prop(seq_qry, seq_ref))
 
 
 def gap_sum_score(

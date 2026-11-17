@@ -147,8 +147,9 @@ rule call_vcf:
 
                     if init_stats.get('n_noop_cpx', 0) > 0:
                         print(
-                            'WARNING: Skipped {n_noop_cpx:,} complex variant(s) with a sequence matching the reference '
-                            'bases it replaces: {label}{more}'.format(
+                            'WARNING: {asm_name}: Skipped {n_noop_cpx:,} complex variant(s) with a sequence matching '
+                            'the reference bases it replaces: {label}{more}'.format(
+                                asm_name=wildcards.asm_name,
                                 n_noop_cpx=init_stats['n_noop_cpx'],
                                 label=', '.join(init_stats['noop_cpx_label']),
                                 more=', ...' if init_stats['n_noop_cpx'] > len(init_stats['noop_cpx_label']) else '',

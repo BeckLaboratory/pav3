@@ -67,6 +67,12 @@ class VarRegionKde:
             self.try_var = False
             return
 
+        # Stop on a split alignment with the unaligned query sequence matching the reference gap (no change or a few
+        # SNVs, see parameter "lg_ref_match_prop"). Small variants inside the gap are not recovered.
+        if interval.qry_matches_ref_gap:
+            self.try_var = False
+            return
+
         # if (
         #         interval.len_ref <= 0 or (
         #             min([interval.len_qry, interval.len_ref]) / max([interval.len_qry, interval.len_ref])
@@ -157,7 +163,9 @@ class VarRegionKde:
                 # The alignment dropped here, but sequences are similar. Additional methods
                 # are needed to refine the missing alignments for these sequences,
                 # which PAV currently does not have. This prevents false substitution CSVs
-                # (INS + DEL).
+                # (INS + DEL). Small regions are still tried, the "lg_ref_match_prop" check (above) removes small
+                # regions matching the reference. Removing this check for large regions adds many false complex
+                # variants in segmental duplications and pericentromeric regions.
                 if prop_fwd > qry_ref_max_ident:
                     self.try_var = kmer_n < 1000
                     return

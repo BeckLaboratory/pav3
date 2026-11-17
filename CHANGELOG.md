@@ -30,6 +30,12 @@ https://common-changelog.org/
   larger variants.
 - Alignment trimming could over-trim when an exact cut-site existed, leaving query or reference bases between the trimmed
   records unaligned. Exact cut-sites are now always preferred.
+- Large SV calling no longer calls a complex variant (CPX) where an aligner split one alignment into two records with
+  identical or nearly identical unaligned sequence on the query and reference between them. Identical calls described
+  no change and were dropped from the VCF with a warning, and nearly identical calls (a few SNVs) were written as false
+  CPX variants. The match threshold is set by the new parameter "lg_ref_match_prop" (0 disables, 1 requires an exact
+  match).
+- The VCF warning for skipped no-op complex variants names the sample.
 
 ## 3.0.1 - 2026-11-03
 

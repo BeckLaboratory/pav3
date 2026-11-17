@@ -8,6 +8,7 @@ __all__ = [
     'DEFAULT_LG_OFF_GAP_MULT',
     'DEFAULT_LG_GAP_SCALE',
     'DEFAULT_LG_SMOOTH_SEGMENTS',
+    'DEFAULT_LG_REF_MATCH_PROP',
     'INV_K_SIZE',
     'INV_INIT_EXPAND',
     'INV_EXPAND_FACTOR',
@@ -54,6 +55,13 @@ Smoothing factor as a minimum proportion of variant length to retain. For exampl
 any segment smaller than 5% of the total SV length is smoothed out (assuming approximate colinearity)
 simplifying the annotated structure. Variant calls retain the original segments, so while this creates an
 approximation of the structure for the call, the full structure is not lost.
+"""
+
+DEFAULT_LG_REF_MATCH_PROP: float = 0.95
+"""
+Large variant candidates with no aligned segments between the anchors are not called if the unaligned query sequence
+matches the reference sequence between the anchors by this proportion or more (length ratio and sequence match). These
+are aligner artifacts splitting one alignment into two records over sequence matching the reference.
 """
 
 

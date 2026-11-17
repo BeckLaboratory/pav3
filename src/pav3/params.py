@@ -475,6 +475,17 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
         advanced=True
     ),
     _ConfigParamElement(
+        'lg_ref_match_prop', 'float', const.DEFAULT_LG_REF_MATCH_PROP,
+        min=(0.0, True), max=(1.0, True),
+        description='Do not call a large variant over a region where the alignment is broken into two records with no '
+                    'aligned segments between them and the unaligned query sequence matches the reference sequence '
+                    'between the alignments. The sequences match if the shorter is at least this proportion of the '
+                    'longer and their alignment match proportion (agglovar.seqmatch.MatchScoreModel.match_prop) is '
+                    'at least this value. Sequences longer than 5 kbp are compared by k-mer Jaccard index instead of '
+                    'alignment. A value of 1.0 requires an exact match, and 0.0 disables the check.',
+        advanced=True
+    ),
+    _ConfigParamElement(
         'vcf_haplotypes', 'str', None,
         description='A comma-separated list of haplotype names to include in the VCF where genotypes are given in this '
                     'order. If not defined, then all haplotypes are written in the order they are defined.'
