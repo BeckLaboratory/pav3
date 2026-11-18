@@ -81,3 +81,28 @@ def test_lg_ref_match_prop():
     for val in (-0.1, 1.1):
         with pytest.raises(ValueError):
             _ = PavParams('asm', {'lg_ref_match_prop': val}).lg_ref_match_prop
+
+
+def test_align_params_default():
+    """minimap2 aligns with the "asm5" preset by default, and explicit or named parameters override it."""
+    assert PavParams('asm', {}).align_params == '-x asm5'
+    assert PavParams('asm', {'align_params': '-x asm20'}).align_params == '-x asm20'
+    assert PavParams('asm', {'align_params': 'pav2'}).align_params.startswith('-x asm20 ')
+
+
+def test_align_merge_params():
+    """Alignment merging is on by default with defaults from constants, and parameters are range-checked."""
+    params = PavParams('asm', {})
+
+    assert params.align_merge is True
+    assert params.align_merge_max_gap == const.DEFAULT_ALIGN_MERGE_MAX_GAP
+    assert params.align_merge_flank == const.DEFAULT_ALIGN_MERGE_FLANK
+    assert params.align_merge_zdrop == const.DEFAULT_ALIGN_MERGE_ZDROP
+    assert params.align_merge_zdrop_model == const.DEFAULT_ALIGN_MERGE_ZDROP_MODEL
+
+    assert PavParams('asm', {'align_merge': 'false'}).align_merge is False
+    assert PavParams('asm', {'align_merge_zdrop': 0}).align_merge_zdrop == 0.0
+
+    for key, val in (('align_merge_max_gap', -1), ('align_merge_flank', 0), ('align_merge_zdrop', -1.0)):
+        with pytest.raises(ValueError):
+            _ = getattr(PavParams('asm', {key: val}), key)

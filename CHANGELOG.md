@@ -24,10 +24,27 @@ https://common-changelog.org/
 
 ## Unreleased
 
+### Changed
+- The default minimap2 alignment preset is `-x asm5` (was `-x asm20`). Alignment records minimap2 fragments with this
+  preset are re-joined by alignment merging (`align_merge`, below). Set `align_params: "-x asm20"` for the previous
+  default.
+- Colinear alignment records fragmented by the aligner are merged into one record before trimming (new parameter
+  `align_merge`, on by default). The gap between adjacent records is re-aligned with the alignment score model, and
+  records are merged unless the gap alignment fails a minimap2-style Z-drop test (unrelated or inverted sequence),
+  which leaves the gap to the large variant caller. Variants in merged gaps are called within the merged record. With
+  minimap2 `-x asm5` alignments, false complex variants (CPX) drop to about the number seen with `-x asm20`
+  alignments. `align_trim-none.parquet` holds the merged records, and the alignments before merging are
+  written to `results/{asm_name}/align/{hap}/align_premerge.parquet`. Merged records are re-scored and get new
+  alignment indexes numbered after the highest pre-merge index. Each candidate junction is reported in
+  `align_merge.parquet`, and `align_merge_filled_loci.parquet` gives the reference and query regions of merged records
+  aligned by merging with the pre-merge records flanking each one, so variants called in them can be identified.
+  Tuning parameters (advanced): `align_merge_max_gap`, `align_merge_flank`, `align_merge_zdrop`, and
+  `align_merge_zdrop_model`.
+
 ### Added
 - `pav3.aligner`: a pairwise aligner (`PAVAligner`) that scores alignments with PAV's affine score model, including
   models with any number of affine gap pieces. Global, query-global, and local modes return alignment table-compatible
-  records. Not yet used by the pipeline. Adds the `numba` dependency.
+  records. Adds the `numba` dependency.
 
 ### Fixed
 - Alignment trimming chose cut-sites that maximized the alignment score removed, which kept variants (mismatches and gaps)

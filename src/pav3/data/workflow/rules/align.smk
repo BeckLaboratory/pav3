@@ -98,9 +98,12 @@ rule align_tables:
         ref_fofn='data/ref/ref.fofn',
         qry_fofn='data/query/{asm_name}/query_{hap}.fofn'
     output:
+        pq_premerge='results/{asm_name}/align/{hap}/align_premerge.parquet',
         pq_none='results/{asm_name}/align/{hap}/align_trim-none.parquet',
         pq_qry='results/{asm_name}/align/{hap}/align_trim-qry.parquet',
         pq_qryref='results/{asm_name}/align/{hap}/align_trim-qryref.parquet',
+        pq_merge='results/{asm_name}/align/{hap}/align_merge.parquet',
+        pq_filled='results/{asm_name}/align/{hap}/align_merge_filled_loci.parquet',
         align_head='results/{asm_name}/align/{hap}/align_headers.gz'
     threads: 1
     run:
@@ -142,6 +145,49 @@ rule align_tables:
                     max_depth=pav_params.align_trim_max_depth,
                     max_overlap=pav_params.align_trim_max_depth_prop
                 )
+
+            # Untrimmed alignments before merging. Alignment indexes of merged records are numbered after the
+            # highest index in this table.
+            df_none.write_parquet(output.pq_premerge)
+
+            # Merge fragmented alignment records (trim-none is the merged table)
+            if pav_params.align_merge:
+                df_merge_qry = pav3.align.trim.trim_alignments_qry(
+                    df=df_none,
+                    df_qry_fai=df_qry_fai,
+                    score_model=score_model,
+                )
+
+                df_none, df_merge = pav3.align.merge.merge_alignments(
+                    df_none=df_none,
+                    df_qry=df_merge_qry,
+                    ref_fa_filename=ref_fa_filename,
+                    qry_fa_filename=qry_fa_filename,
+                    df_qry_fai=df_qry_fai,
+                    score_model=score_model,
+                    lc_model=lc_model,
+                    max_gap=pav_params.align_merge_max_gap,
+                    flank=pav_params.align_merge_flank,
+                    zdrop=pav_params.align_merge_zdrop,
+                    zdrop_score_model=pav_params.align_merge_zdrop_model,
+                )
+
+                del df_merge_qry
+
+                if pav_params.debug:
+                    try:
+                        pav3.align.records.check_matched_bases(
+                            df_none.filter(pl.col('align_index').is_in(df_merge['align_index'].drop_nulls().implode())),
+                            ref_fa_filename, qry_fa_filename
+                        )
+                    except Exception as e:
+                        raise ValueError(f'Failed to check matched bases in merged alignment records: {wildcards.asm_name}-{wildcards.hap}: {e}') from e
+            else:
+                df_merge = pl.DataFrame([], schema=pav3.align.merge.MERGE_TABLE_SCHEMA)
+
+            df_merge.write_parquet(output.pq_merge)
+
+            pav3.align.merge.get_filled_loci(df_merge).write_parquet(output.pq_filled)
 
             df_none.write_parquet(output.pq_none)
 

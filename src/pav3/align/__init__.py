@@ -6,6 +6,7 @@ __all__ = [
     'features',
     'lcmodel',
     'lift',
+    'merge',
     'op',
     'records',
     'score',

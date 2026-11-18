@@ -9,6 +9,11 @@ __all__ = [
     'DEFAULT_LG_GAP_SCALE',
     'DEFAULT_LG_SMOOTH_SEGMENTS',
     'DEFAULT_LG_REF_MATCH_PROP',
+    'DEFAULT_ALIGN_MERGE',
+    'DEFAULT_ALIGN_MERGE_MAX_GAP',
+    'DEFAULT_ALIGN_MERGE_FLANK',
+    'DEFAULT_ALIGN_MERGE_ZDROP',
+    'DEFAULT_ALIGN_MERGE_ZDROP_MODEL',
     'INV_K_SIZE',
     'INV_INIT_EXPAND',
     'INV_EXPAND_FACTOR',
@@ -74,6 +79,22 @@ DEFAULT_ALIGN_TRIM_MAX_DEPTH = 20
 
 DEFAULT_MIN_MAPQ = 20
 """Default minimum MAPQ for alignment records. Records below this threshold are tagged with the MAPQ filter."""
+
+DEFAULT_ALIGN_MERGE: bool = True
+"""Merge colinear alignment records fragmented by the aligner (see pav3.align.merge)."""
+
+DEFAULT_ALIGN_MERGE_MAX_GAP: int = 25_000
+"""Maximum reference or query gap between two alignment records to merge them."""
+
+DEFAULT_ALIGN_MERGE_FLANK: int = 50
+"""Number of aligned bases each alignment record is cut back from a junction before filling the gap."""
+
+DEFAULT_ALIGN_MERGE_ZDROP: float = 200.0
+"""Reject a gap fill if its score drops by more than this value beyond the drop explained by gap lengths (minimap2
+Z-drop test, minimap2 "asm20" default)."""
+
+DEFAULT_ALIGN_MERGE_ZDROP_MODEL: str = 'affine::match=1,mismatch=4,gap=6:2;26:1'
+"""Score model for the gap-fill Z-drop test (minimap2 "asm20" scoring)."""
 
 
 #

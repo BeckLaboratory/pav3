@@ -31,7 +31,7 @@ DEFAULT_ALIGNER: str = 'minimap2'
 """Default alignment program."""
 
 DEFAULT_ALIGNER_PARAMS: dict[str, str] = {
-    'minimap2': '-x asm20',
+    'minimap2': '-x asm5',
     'lra': '',
 }
 """Default alignment parameters by aligner."""
@@ -392,8 +392,10 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
     ),
     _ConfigParamElement(
         'align_params', 'str', is_null=True,
-        description='Parameters for the aligner. Default depends on aligner (minimap2: "-x asm20"). '
-                    'Keyword "pav2" reverts to legacy parameters used by PAV versions 1 & 2.'
+        description='Parameters for the aligner. Default depends on aligner (minimap2: "-x asm5"). minimap2 '
+                    'breaks "-x asm5" alignments into colinear fragments at diverged sequence and moderately sized '
+                    'indels, which PAV re-joins by merging alignment records (see "align_merge"). Keyword "pav2" '
+                    'reverts to legacy parameters used by PAV versions 1 & 2.'
     ),
     _ConfigParamElement(
         'lc_model', 'str', default='none',
@@ -433,6 +435,47 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
         'align_trim_max_depth_prop', 'float', 0.8, min=0.0, max=1.0,
         description='When trimming alignment records, filter out records where this proportion of the '
                     'alignment record is in regions with depth greater than "align_trim_max_depth").',
+        advanced=True
+    ),
+
+    _ConfigParamElement(
+        'align_merge', 'bool', const.DEFAULT_ALIGN_MERGE,
+        description='Merge colinear alignment records the aligner fragmented (e.g. at diverged sequence or moderately '
+                    'sized indels). The query and reference between adjacent records are aligned with the alignment '
+                    'score model ("align_score_model"), and the records are merged into one record if the alignment '
+                    'is colinear (see "align_merge_zdrop"). Variants in merged gaps are called within the merged '
+                    'alignment record instead of by the large variant caller. Alignments before merging are written '
+                    'to "results/{asm_name}/align/{hap}/align_premerge.parquet" ("align_trim-none.parquet" is merged), '
+                    'and merged records get new alignment indexes numbered after the highest pre-merge index. Each '
+                    'candidate junction is reported in "align_merge.parquet", and the regions of merged records '
+                    'aligned by merging (to identify variants called in them) are in '
+                    '"align_merge_filled_loci.parquet".'
+    ),
+    _ConfigParamElement(
+        'align_merge_max_gap', 'int', const.DEFAULT_ALIGN_MERGE_MAX_GAP, min=0,
+        description='Maximum reference or query gap between two alignment records to merge them (see "align_merge"). '
+                    'Reference overlaps up to this size are also merged.',
+        advanced=True
+    ),
+    _ConfigParamElement(
+        'align_merge_flank', 'int', const.DEFAULT_ALIGN_MERGE_FLANK, min=1,
+        description='When merging alignment records, cut each record back by this many aligned bases from the gap '
+                    'and re-align them with the gap so variants near the original record ends are placed with the '
+                    'full context.',
+        advanced=True
+    ),
+    _ConfigParamElement(
+        'align_merge_zdrop', 'float', const.DEFAULT_ALIGN_MERGE_ZDROP, min=0.0,
+        description='When merging alignment records, do not merge if the gap alignment score drops by more than this '
+                    'value beyond what gap lengths explain (minimap2 Z-drop test scored with '
+                    '"align_merge_zdrop_model"). Prevents aligning through unrelated or inverted sequence. 0 disables '
+                    'the test.',
+        advanced=True
+    ),
+    _ConfigParamElement(
+        'align_merge_zdrop_model', 'str', const.DEFAULT_ALIGN_MERGE_ZDROP_MODEL,
+        description='Score model for the Z-drop test when merging alignment records (see "align_merge_zdrop"), as a '
+                    'string argument to pav.align.score.get_score_model(). The default is minimap2 "asm20" scoring.',
         advanced=True
     ),
 
