@@ -14,6 +14,8 @@ __all__ = [
     'DEFAULT_ALIGN_MERGE_FLANK',
     'DEFAULT_ALIGN_MERGE_ZDROP',
     'DEFAULT_ALIGN_MERGE_ZDROP_MODEL',
+    'DEFAULT_REF_MMI_K',
+    'DEFAULT_REF_MMI_W',
     'INV_K_SIZE',
     'INV_INIT_EXPAND',
     'INV_EXPAND_FACTOR',
@@ -95,6 +97,13 @@ Z-drop test, minimap2 "asm20" default)."""
 
 DEFAULT_ALIGN_MERGE_ZDROP_MODEL: str = 'affine::match=1,mismatch=4,gap=6:2;26:1'
 """Score model for the gap-fill Z-drop test (minimap2 "asm20" scoring)."""
+
+DEFAULT_REF_MMI_K: int = 19
+"""k-mer size for the reference minimap2 index PAV builds for mapping query segments with mappy."""
+
+DEFAULT_REF_MMI_W: int = 10
+"""Minimizer window size for the reference minimap2 index (denser than "-x asm5" so short segments have enough
+minimizers to map)."""
 
 
 #

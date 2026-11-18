@@ -27,6 +27,7 @@ set-threads:
 
 set-resources:
   - data_ref_info_table:runtime=240
+  - data_ref_mmi:mem_mb=20480
   - align_map:mem_mb=49152
   - align_map:runtime=720
   - align_depth:mem_mb=8192

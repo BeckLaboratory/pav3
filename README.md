@@ -79,6 +79,21 @@ Suitable references:
   https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/HGSVC2/technical/reference/20200513_hg38_NoALT/
 * T2T-CHM13v2.0 (UCSC hs1), unaltered.
 
+PAV maps query segments to the reference with mappy, which uses a minimap2 index of the reference
+(`data/ref/ref.mmi`). The index is not part of the default run yet; build it with `pav3 batch data_ref_mmi`. For a
+human reference, building takes about a minute and 14 GB of memory, and the index is about 9.5 GB. To reuse an
+existing index, set `ref_mmi` in `pav.yaml`, and PAV links to it instead of building one:
+
+```yaml
+reference: /path/to/hs1.fa.gz
+ref_mmi: /path/to/hs1.mmi
+```
+
+PAV checks that the index has the same sequence names and lengths as the reference. It must be one part, which
+minimap2 builds when `-I` is larger than the reference (e.g. `minimap2 -k19 -w10 -I 100G -d hs1.mmi hs1.fa.gz`), and
+it must store sequences (not built with `--idx-no-seq`). PAV builds its own index with `-k19 -w10` (`ref_mmi_k` and
+`ref_mmi_w`); denser than the `-x asm5` index (`-w19`) so short segments have enough minimizers to map.
+
 ### Assembly table
 
 The assembly table lists the input assemblies, one row per assembly. PAV uses the first of these files it finds in
@@ -120,8 +135,8 @@ indexes a FASTA file for the haplotype, which adds to the run time.
 ### Per-assembly configuration
 
 The optional `config` column sets options for one assembly, overriding `pav.yaml` and PAV defaults. It holds
-semicolon-separated `key=value` pairs (e.g. `min_mapq=30;lc_model=default`). `reference` can only be set in
-`pav.yaml`.
+semicolon-separated `key=value` pairs (e.g. `min_mapq=30;lc_model=default`). `reference` and the reference index
+options (`ref_mmi`, `ref_mmi_k`, and `ref_mmi_w`) can only be set in `pav.yaml`.
 
 
 ## Run

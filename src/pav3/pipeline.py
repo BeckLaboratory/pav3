@@ -41,7 +41,7 @@ import yaml
 
 import agglovar
 
-from .params import PavParams
+from .params import CONFIG_PARAM_DICT, PavParams
 from .seq import fa_to_record_iter, gfa_to_record_iter
 
 logger = logging.getLogger(__name__)
@@ -544,8 +544,8 @@ def _get_config_with_override(
 
     :returns: A config object.
 
-    :raises ValueError: If the reference configuration parameter is defined per sample. References must be across
-        all samples.
+    :raises ValueError: If the reference configuration parameter or another parameter that applies to all samples
+        (e.g. the reference index) is defined per sample.
     """
     if override_config is None:
         return config
@@ -558,6 +558,9 @@ def _get_config_with_override(
     for key, val in override_config.items():
         if key in {'reference'}:
             raise ValueError('The reference configuration parameter cannot be defined per sample.')
+
+        if key in CONFIG_PARAM_DICT.keys() and CONFIG_PARAM_DICT[key].global_only:
+            raise ValueError(f'The "{key}" configuration parameter cannot be defined per sample.')
 
         config[key] = val
 

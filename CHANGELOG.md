@@ -42,6 +42,12 @@ https://common-changelog.org/
   `align_merge_zdrop_model`.
 
 ### Added
+- Reference minimap2 index for mapping query segments to the reference with mappy (rule `data_ref_mmi`,
+  `data/ref/ref.mmi`; not built by default targets yet). New parameter `ref_mmi` links an existing index instead of
+  building one, after checking that its sequence names and lengths match the reference and that it is one part and
+  stores sequences. PAV builds the index with `-k19 -w10` (advanced parameters `ref_mmi_k` and `ref_mmi_w`). These
+  parameters can only be set in `pav.yaml`, not per assembly. Adds the `mappy` dependency (builds from source on
+  Linux; needs a C compiler and zlib headers).
 - `pav3.aligner`: a pairwise aligner (`PAVAligner`) that scores alignments with PAV's affine score model, including
   models with any number of affine gap pieces. Global, query-global, and local modes return alignment table-compatible
   records. Adds the `numba` dependency.

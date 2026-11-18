@@ -1,12 +1,14 @@
 """Tests for filter and merge configuration defaults."""
 from __future__ import annotations
 
+import polars as pl
 import pytest
 
 from pav3 import const
 from pav3.align.lcmodel import get_model
 from pav3.align.lcmodel._lcmodel_null import LCAlignModelNull
 from pav3.params import PavParams
+from pav3.pipeline import get_override_config
 from pav3.workflow.call import get_merge_params
 
 
@@ -88,6 +90,33 @@ def test_align_params_default():
     assert PavParams('asm', {}).align_params == '-x asm5'
     assert PavParams('asm', {'align_params': '-x asm20'}).align_params == '-x asm20'
     assert PavParams('asm', {'align_params': 'pav2'}).align_params.startswith('-x asm20 ')
+
+
+def test_ref_mmi_params():
+    """Reference index parameters have defaults, are range-checked, and cannot be set per assembly."""
+    params = PavParams(None, {})
+
+    assert params.ref_mmi is None
+    assert params.ref_mmi_k == const.DEFAULT_REF_MMI_K
+    assert params.ref_mmi_w == const.DEFAULT_REF_MMI_W
+
+    params = PavParams(None, {'ref_mmi': 'ref/hs1.mmi', 'ref_mmi_k': '15', 'ref_mmi_w': 19})
+    assert (params.ref_mmi, params.ref_mmi_k, params.ref_mmi_w) == ('ref/hs1.mmi', 15, 19)
+
+    for key, val in (('ref_mmi_k', 0), ('ref_mmi_k', 29), ('ref_mmi_w', 0), ('ref_mmi_w', 256)):
+        with pytest.raises(ValueError):
+            _ = getattr(PavParams(None, {key: val}), key)
+
+    asm_table = pl.DataFrame({'name': ['asm'], 'config': ['ref_mmi=other.mmi']})
+
+    with pytest.raises(RuntimeError, match='"ref_mmi" applies to all assemblies'):
+        PavParams('asm', {}, asm_table)
+
+    with pytest.raises(ValueError, match='"ref_mmi_w" configuration parameter cannot be defined per sample'):
+        get_override_config({}, 'asm', pl.DataFrame({'name': ['asm'], 'config': ['ref_mmi_w=5']}))
+
+    # Other parameters may still be set per assembly
+    assert PavParams('asm', {}, pl.DataFrame({'name': ['asm'], 'config': ['min_mapq=5']})).min_mapq == 5
 
 
 def test_align_merge_params():

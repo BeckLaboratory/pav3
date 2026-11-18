@@ -182,6 +182,12 @@ class PavParams:
                     f'{config_string}'
                 )
 
+            if key in CONFIG_PARAM_DICT.keys() and CONFIG_PARAM_DICT[key].global_only:
+                raise RuntimeError(
+                    f'Cannot get assembly configuration: Parameter "{key}" applies to all assemblies and cannot be '
+                    f'set per assembly (set it in the PAV configuration file): {config_string}'
+                )
+
             # Set value
             self._config_override[key] = val
 
@@ -236,6 +242,8 @@ class _ConfigParamElement(object):
         outside this class. Alignment parameters must be adjusted for the aligner, and so it is not processed here,
         however, the alignment ConfigParam objects are included to simplify parameter documentation.
     :param advanced: `True` if the parameter is an advanced option and should not be shown in brief documentation.
+    :param global_only: `True` if the parameter applies to the whole run (e.g. shared reference files) and can only be
+        set in the PAV configuration, not per assembly.
     """
 
     name: str
@@ -249,6 +257,7 @@ class _ConfigParamElement(object):
     description: str = None
     is_null: bool = False
     advanced: bool = False
+    global_only: bool = False
 
     def __post_init__(self) -> None:
         """Check attributes."""
@@ -396,6 +405,29 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
                     'breaks "-x asm5" alignments into colinear fragments at diverged sequence and moderately sized '
                     'indels, which PAV re-joins by merging alignment records (see "align_merge"). Keyword "pav2" '
                     'reverts to legacy parameters used by PAV versions 1 & 2.'
+    ),
+    _ConfigParamElement(
+        'ref_mmi', 'str',
+        description='Existing minimap2 index (.mmi) of the reference for mapping query segments to the reference '
+                    '(mappy). PAV links it to "data/ref/ref.mmi" instead of building an index. The index must be '
+                    'built from the same reference sequences (names and lengths are checked), store sequences and '
+                    'names (no "--idx-no-seq" or "--idx-no-name"), and be one part (minimap2 "-I" larger than the '
+                    'reference). If not set, PAV builds the index (see "ref_mmi_k" and "ref_mmi_w"). Set in the PAV '
+                    'configuration file only (not per assembly).',
+        global_only=True
+    ),
+    _ConfigParamElement(
+        'ref_mmi_k', 'int', const.DEFAULT_REF_MMI_K, min=1, max=28,
+        description='k-mer size of the reference minimap2 index PAV builds when "ref_mmi" is not set (minimap2 "-k"). '
+                    'Set in the PAV configuration file only.',
+        advanced=True, global_only=True
+    ),
+    _ConfigParamElement(
+        'ref_mmi_w', 'int', const.DEFAULT_REF_MMI_W, min=1, max=255,
+        description='Minimizer window size of the reference minimap2 index PAV builds when "ref_mmi" is not set '
+                    '(minimap2 "-w"). Smaller values find shorter segments but make a larger index (about 9.5 GB at '
+                    'the default for a human reference, 6 GB at 19). Set in the PAV configuration file only.',
+        advanced=True, global_only=True
     ),
     _ConfigParamElement(
         'lc_model', 'str', default='none',

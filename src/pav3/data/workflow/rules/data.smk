@@ -98,6 +98,40 @@ rule data_ref_info_table:
             )
 
 
+# Reference minimap2 index (.mmi) for mapping query segments to the reference with mappy.
+#
+# If "ref_mmi" is set in the PAV configuration, the existing index is checked against the reference (sequence names
+# and lengths, one part, sequences stored) and linked. Otherwise, the index is built from the reference FASTA with
+# "ref_mmi_k" and "ref_mmi_w".
+rule data_ref_mmi:
+    input:
+        fofn='data/ref/ref.fofn'
+    output:
+        mmi='data/ref/ref.mmi'
+    threads: 3
+    run:
+        with pav3.workflow.perf.perf_log(rule, wildcards, PAV_CONFIG, ASM_TABLE):
+            pav_params = pav3.params.PavParams(None, PAV_CONFIG, ASM_TABLE)
+
+            ref_fa, ref_fai = pav3.pipeline.expand_fofn(input.fofn)[:2]
+            df_ref_fai = agglovar.fa.read_fai(ref_fai)
+
+            if pav_params.ref_mmi is not None:
+                mmi_info = pav3.aligner.mmi.link_mmi(pav_params.ref_mmi, output.mmi, df_ref_fai)
+                action = f'Linked {pav_params.ref_mmi}'
+
+            else:
+                mmi_info = pav3.aligner.mmi.check_mmi(
+                    pav3.aligner.mmi.build_mmi(
+                        ref_fa, output.mmi, k=pav_params.ref_mmi_k, w=pav_params.ref_mmi_w, n_threads=threads
+                    ),
+                    df_ref_fai
+                )
+                action = 'Built'
+
+            print(f'Reference minimap2 index: {action}: {output.mmi} ({mmi_info})', flush=True)
+
+
 # Prepare reference FASTA.
 #
 # Creates an FOFN file with two entries, the first is always the path to the reference FASTA file, and the second is
