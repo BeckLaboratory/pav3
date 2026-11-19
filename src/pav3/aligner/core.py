@@ -119,8 +119,9 @@ class AlignResult:
     ) -> dict[str, Any]:
         """Get an alignment table record for this alignment.
 
-        Fields set by the caller in an alignment table ("align_index", "qry_order", "mapq", "flags", and "rg") are
-        set to None and "filter" is an empty list. Any of these may be given in ``cols``, which may also add fields.
+        Fields set by the caller in an alignment table ("align_index", "qry_order", "mapq", "flags", "rg", and
+        "alignment_source") are set to None and "filter" is an empty list. Any of these may be given in ``cols``,
+        which may also add fields.
 
         :param chrom: Reference sequence name.
         :param qry_id: Query sequence name.
@@ -180,6 +181,7 @@ class AlignResult:
             'is_rev': is_rev,
             'flags': None,
             'align_ops': op.arr_to_row(op_arr),
+            'alignment_source': None,
             'score': float(self.score),
         }
 

@@ -9,6 +9,7 @@ __all__ = [
     'merge',
     'op',
     'records',
+    'remap',
     'score',
     'tables',
     'trim',

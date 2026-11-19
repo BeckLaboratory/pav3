@@ -81,7 +81,10 @@ Suitable references:
 
 PAV maps query segments to the reference with mappy, which uses a minimap2 index of the reference
 (`data/ref/ref.mmi`), and a table of how often each minimizer in the index occurs in the reference
-(`data/ref/ref.mmi.occ.npz`), which identifies repetitive segments. Both are built by the `data_init` target. For a
+(`data/ref/ref.mmi.occ.npz`), which identifies repetitive segments. Both are built by the `data_init` target. The
+index is loaded (about 10 GB of memory for a human reference) to map unaligned query sequence between alignment records
+(`align_remap`, in the `align_tables` rule) and the inserted sequence of insertions (`ins_remap`, rule
+`call_ins_remap`). If both are disabled, the index is not needed by assembly rules. For a
 human reference, the index takes about a minute and 14 GB of memory to build and is about 9.5 GB; the occurrence table
 takes about 20 seconds and 2 GB of memory and is about 380 MB. To reuse an existing index, set `ref_mmi` in
 `pav.yaml`, and PAV links to it instead of building one:

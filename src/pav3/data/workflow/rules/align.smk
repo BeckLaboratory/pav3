@@ -58,6 +58,27 @@ def align_index_files(
     return []
 
 
+def align_remap_files(
+        wildcards: dict[str, str]
+) -> dict[str, str]:
+    """
+    Get reference minimap2 index files for mapping unaligned query sequence between alignment records.
+
+    Args:
+        wildcards: Rule wildcards.
+
+    Returns:
+        A dict of input files (empty if "align_remap" is disabled).
+    """
+    if not pav3.params.PavParams(wildcards['asm_name'], PAV_CONFIG, ASM_TABLE).align_remap:
+        return {}
+
+    return {
+        'ref_mmi': 'data/ref/ref.mmi',
+        'ref_mmi_occ': 'data/ref/ref.mmi.occ.npz',
+    }
+
+
 #
 # Rules
 #
@@ -94,6 +115,7 @@ rule align_depth:
 # Get alignment BED for one part (one aligned cell or split BAM) in one assembly.
 rule align_tables:
     input:
+        unpack(align_remap_files),
         sam='temp/{asm_name}/align/trim-none/align_qry_{hap}.sam.gz',
         ref_fofn='data/ref/ref.fofn',
         qry_fofn='data/query/{asm_name}/query_{hap}.fofn'
@@ -188,6 +210,55 @@ rule align_tables:
             df_merge.write_parquet(output.pq_merge)
 
             pav3.align.merge.get_filled_loci(df_merge).write_parquet(output.pq_filled)
+
+            # Map unaligned query sequence between alignment records (after merging). New records are added to
+            # trim-none and query-trimmed with it.
+            if pav_params.align_remap:
+                align_seed = pav3.align.remap.get_remap_seed(
+                    input.ref_mmi, input.ref_mmi_occ,
+                    ref_fa_filename=ref_fa_filename,
+                    score_model=score_model,
+                    n_threads=threads,
+                )
+
+                df_none, df_remap_seg = pav3.align.remap.map_unaligned(
+                    df_none=df_none,
+                    qry_fa_filename=qry_fa_filename,
+                    df_qry_fai=df_qry_fai,
+                    align_seed=align_seed,
+                    score_model=score_model,
+                    lc_model=lc_model,
+                    min_mapq=pav_params.min_mapq,
+                    min_len=pav_params.remap_min_len,
+                    max_len=pav_params.remap_max_len,
+                    max_rep_prop=pav_params.remap_max_rep_prop,
+                )
+
+                del align_seed  # Release the minimap2 index
+
+                print(
+                    f'Unaligned query sequence mapped ({wildcards.asm_name}-{wildcards.hap}): '
+                    + ', '.join(
+                        f'{status}={n:,d} ({bp:,d} bp, {n_record:,d} records)' for status, n, bp, n_record in (
+                            df_remap_seg.group_by('status')
+                            .agg(pl.len(), pl.col('qry_len').sum(), pl.col('n_record').sum())
+                            .sort('status')
+                            .rows()
+                        )
+                    ),
+                    flush=True
+                )
+
+                if pav_params.debug:
+                    try:
+                        pav3.align.records.check_matched_bases(
+                            df_none.filter(
+                                pl.col('alignment_source') == pav3.const.ALIGNMENT_SOURCE_UNALIGNED
+                            ),
+                            ref_fa_filename, qry_fa_filename
+                        )
+                    except Exception as e:
+                        raise ValueError(f'Failed to check matched bases in mapped unaligned sequence: {wildcards.asm_name}-{wildcards.hap}: {e}') from e
 
             df_none.write_parquet(output.pq_none)
 

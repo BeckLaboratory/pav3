@@ -35,9 +35,18 @@ ALIGN: dict[str, PolarsDataType] = {
     'align_ops': pl.Struct({
         'op_code': pl.List(pl.UInt8),
         'op_len': pl.List(pl.Int32)
-    })
+    }),
+    'alignment_source': pl.Int8,
 }
-"""Schema of alignment tables excluding features (added by align.features)."""
+"""Schema of alignment tables excluding features (added by align.features).
+
+"alignment_source" is how the record was produced (constants in :mod:`pav3.const`): 0
+(:const:`pav3.const.ALIGNMENT_SOURCE_ALIGNER`) for records from the aligner, 1
+(:const:`pav3.const.ALIGNMENT_SOURCE_MERGE`) for records merging aligner records across a gap
+(:mod:`pav3.align.merge`), 2 (:const:`pav3.const.ALIGNMENT_SOURCE_UNALIGNED`) for unaligned query sequence between
+records mapped by PAV, and 3 (:const:`pav3.const.ALIGNMENT_SOURCE_INS`) for inserted sequence mapped by PAV (remapped
+insertion tables only, :mod:`pav3.align.remap`).
+"""
 
 VARIANT: dict[str, PolarsDataType] = {
     'chrom': agglovar.schema.VARIANT['chrom'],

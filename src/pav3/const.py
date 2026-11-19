@@ -16,6 +16,15 @@ __all__ = [
     'DEFAULT_ALIGN_MERGE_ZDROP_MODEL',
     'DEFAULT_REF_MMI_K',
     'DEFAULT_REF_MMI_W',
+    'DEFAULT_ALIGN_REMAP',
+    'DEFAULT_INS_REMAP',
+    'DEFAULT_REMAP_MIN_LEN',
+    'DEFAULT_REMAP_MAX_LEN',
+    'DEFAULT_REMAP_MAX_REP_PROP',
+    'ALIGNMENT_SOURCE_ALIGNER',
+    'ALIGNMENT_SOURCE_MERGE',
+    'ALIGNMENT_SOURCE_UNALIGNED',
+    'ALIGNMENT_SOURCE_INS',
     'INV_K_SIZE',
     'INV_INIT_EXPAND',
     'INV_EXPAND_FACTOR',
@@ -104,6 +113,38 @@ DEFAULT_REF_MMI_K: int = 19
 DEFAULT_REF_MMI_W: int = 10
 """Minimizer window size for the reference minimap2 index (denser than "-x asm5" so short segments have enough
 minimizers to map)."""
+
+DEFAULT_ALIGN_REMAP: bool = True
+"""Map unaligned query sequence between alignment records and add the alignments to the alignment tables."""
+
+DEFAULT_INS_REMAP: bool = True
+"""Map the inserted sequence of intra-alignment insertions to the reference."""
+
+DEFAULT_REMAP_MIN_LEN: int = 50
+"""Minimum length of unaligned query sequence and insertions to map."""
+
+DEFAULT_REMAP_MAX_LEN: int = 1_000_000
+"""Maximum length of unaligned query sequence and insertions to map."""
+
+DEFAULT_REMAP_MAX_REP_PROP: float = 0.5
+"""Do not map sequence if at least this proportion of its minimizers is repetitive in the reference."""
+
+
+#
+# Alignment record sources ("alignment_source" column of alignment tables)
+#
+
+ALIGNMENT_SOURCE_ALIGNER: int = 0
+"""Alignment record from the aligner."""
+
+ALIGNMENT_SOURCE_MERGE: int = 1
+"""Alignment record merging aligner records across a gap aligned by PAV (pav3.align.merge)."""
+
+ALIGNMENT_SOURCE_UNALIGNED: int = 2
+"""Alignment record for unaligned query sequence between alignment records, mapped by PAV (pav3.align.remap)."""
+
+ALIGNMENT_SOURCE_INS: int = 3
+"""Alignment record for inserted sequence of an intra-alignment insertion, mapped by PAV (pav3.align.remap)."""
 
 
 #

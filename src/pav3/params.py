@@ -510,6 +510,40 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
                     'string argument to pav.align.score.get_score_model(). The default is minimap2 "asm20" scoring.',
         advanced=True
     ),
+    _ConfigParamElement(
+        'align_remap', 'bool', const.DEFAULT_ALIGN_REMAP,
+        description='Map unaligned query sequence between alignment records (at least "remap_min_len" bases outside '
+                    'every untrimmed record, after merging) to the reference with the reference minimap2 index '
+                    '("ref_mmi"), and add the alignments to the untrimmed alignment table before query trimming. '
+                    'Repetitive sequence is not mapped (see "remap_max_rep_prop"), and alignments below "min_mapq" are '
+                    'not added. New records have "alignment_source" 2 in the alignment tables and are used like other '
+                    'alignment records, including for large variant calls.'
+    ),
+    _ConfigParamElement(
+        'ins_remap', 'bool', const.DEFAULT_INS_REMAP,
+        description='Map the inserted sequence of intra-alignment insertions (at least "remap_min_len" bases) to the '
+                    'reference with the reference minimap2 index ("ref_mmi"). Alignments are written to '
+                    '"results/{asm_name}/align/{hap}/ins_remapped.parquet" ("alignment_source" 3) with columns '
+                    'linking them to the insertion. Repetitive sequence is not mapped (see "remap_max_rep_prop").'
+    ),
+    _ConfigParamElement(
+        'remap_min_len', 'int', const.DEFAULT_REMAP_MIN_LEN, min=1,
+        description='Minimum length of unaligned query sequence ("align_remap") and insertions ("ins_remap") to map.',
+        advanced=True
+    ),
+    _ConfigParamElement(
+        'remap_max_len', 'int', const.DEFAULT_REMAP_MAX_LEN, min=1,
+        description='Maximum length of unaligned query sequence ("align_remap") and insertions ("ins_remap") to map.',
+        advanced=True
+    ),
+    _ConfigParamElement(
+        'remap_max_rep_prop', 'float', const.DEFAULT_REMAP_MAX_REP_PROP, min=0.0, max=1.0,
+        description='Do not map unaligned query sequence ("align_remap") or insertions ("ins_remap") if at least this '
+                    'proportion of the sequence\'s minimizers occur in the reference at least as often as the '
+                    'minimap2 repeat threshold (the most frequent 0.02% of minimizers). Repetitive sequence is slow '
+                    'to map and its placements are arbitrary copies of the repeat.',
+        advanced=True
+    ),
 
     # Variant calling
     _ConfigParamElement(

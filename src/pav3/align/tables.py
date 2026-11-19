@@ -24,7 +24,7 @@ from typing import Iterable, Optional
 
 import Bio.Seq
 
-from .. import schema
+from .. import const, schema
 
 from ..io import SamStreamer
 from ..region import Region
@@ -258,6 +258,7 @@ def sam_to_align_table(
         'mapq',
         'is_rev', 'flags',
         'align_ops',
+        'alignment_source',
     ]
 
     if not sam_path.is_file() or sam_path.stat().st_size == 0:
@@ -416,7 +417,8 @@ def sam_to_align_table(
                     'mapq': mapq,
                     'is_rev': is_rev,
                     'flags': flags,
-                    'align_ops': op.arr_to_row(op_arr)
+                    'align_ops': op.arr_to_row(op_arr),
+                    'alignment_source': const.ALIGNMENT_SOURCE_ALIGNER,
                 }
 
                 record_list.append(row)

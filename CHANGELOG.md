@@ -25,6 +25,15 @@ https://common-changelog.org/
 ## Unreleased
 
 ### Changed
+- Unaligned query sequence between alignment records (at least 50 bp outside every untrimmed record, after merging)
+  is mapped to the reference with the reference minimap2 index and added to the untrimmed alignment table before
+  query trimming (new parameter `align_remap`, on by default). The new records are query- and reference-trimmed with
+  the other records and are used like other alignment records, including for large variant calls. Repetitive sequence (at least half
+  of its minimizers above the minimap2 repeat threshold), sequence without minimizers, and sequence longer than 1 Mbp
+  are not mapped, and alignments below `min_mapq` are not added (arbitrary placements would become anchors and
+  segments of large variants). `align_tables` now loads the minimap2 index (about 10 GB for a human reference).
+- Alignment tables have a new `alignment_source` column: 0 for aligner records, 1 for merged records, 2 for mapped
+  unaligned sequence, and 3 for remapped insertions.
 - The default minimap2 alignment preset is `-x asm5` (was `-x asm20`). Alignment records minimap2 fragments with this
   preset are re-joined by alignment merging (`align_merge`, below). Set `align_params: "-x asm20"` for the previous
   default.
@@ -42,6 +51,12 @@ https://common-changelog.org/
   `align_merge_zdrop_model`.
 
 ### Added
+- Remapped insertions: the inserted sequence of intra-alignment insertions (at least 50 bp) is mapped to the
+  reference in query orientation (new rule `call_ins_remap`, parameter `ins_remap`, on by default) and written to
+  `results/{asm_name}/align/{hap}/ins_remapped.parquet` as alignment records (`alignment_source` 3, alignment indexes
+  after the highest index in the alignment tables) with columns linking each record to its insertion (`var_id`,
+  `var_align_index`, `var_qry_pos`, `var_qry_end`). The records are not used by variant calling yet.
+- Advanced parameters `remap_min_len`, `remap_max_len`, and `remap_max_rep_prop` for `align_remap` and `ins_remap`.
 - Reference minimap2 index for mapping query segments to the reference with mappy (rule `data_ref_mmi`,
   `data/ref/ref.mmi`), and a table of the reference occurrence of each minimizer in the index (rule
   `data_ref_mmi_occ`, `data/ref/ref.mmi.occ.npz`). Both are built by the `data_init` target. New parameter `ref_mmi` links an existing index instead of

@@ -26,6 +26,30 @@ global temp
 
 
 #
+# Definitions
+#
+
+def call_ins_remap_files(
+        wildcards: dict[str, str]
+) -> dict[str, str]:
+    """
+    Get the remapped insertion table if insertions are remapped.
+
+    Args:
+        wildcards: Rule wildcards.
+
+    Returns:
+        A dict of input files (empty if "ins_remap" is disabled).
+    """
+    if not pav3.params.PavParams(wildcards['asm_name'], PAV_CONFIG, ASM_TABLE).ins_remap:
+        return {}
+
+    return {
+        'ins_remapped': f'results/{wildcards["asm_name"]}/align/{wildcards["hap"]}/ins_remapped.parquet',
+    }
+
+
+#
 # Rules
 #
 
@@ -385,6 +409,7 @@ rule call_tables_hap:
 # Integrate variant sources
 rule call_integrate_sources:
     input:
+        unpack(call_ins_remap_files),
         inter_insdel='temp/{asm_name}/call_hap/inter_insdel_{hap}.parquet',
         inter_inv='temp/{asm_name}/call_hap/inter_inv_{hap}.parquet',
         inter_cpx='temp/{asm_name}/call_hap/inter_cpx_{hap}.parquet',
@@ -413,6 +438,79 @@ rule call_integrate_sources:
                 input=dict(input),
                 output=dict(output),
             )
+
+
+# Map the inserted sequence of intra-alignment insertions to the reference
+rule call_ins_remap:
+    input:
+        intra_insdel='temp/{asm_name}/call_hap/intra_insdel_{hap}.parquet',
+        align_none='results/{asm_name}/align/{hap}/align_trim-none.parquet',
+        ref_fofn='data/ref/ref.fofn',
+        qry_fofn='data/query/{asm_name}/query_{hap}.fofn',
+        ref_mmi='data/ref/ref.mmi',
+        ref_mmi_occ='data/ref/ref.mmi.occ.npz',
+    output:
+        pq='results/{asm_name}/align/{hap}/ins_remapped.parquet',
+    threads: 1
+    run:
+        with pav3.workflow.perf.perf_log(rule, wildcards, PAV_CONFIG, ASM_TABLE):
+            pav_params = pav3.params.PavParams(wildcards.asm_name, PAV_CONFIG, ASM_TABLE)
+
+            ref_fa_filename = str(pav3.pipeline.expand_fofn(input.ref_fofn)[0])
+            qry_fa_filename, qry_fai_filename = pav3.pipeline.expand_fofn(input.qry_fofn)[:2]
+
+            df_qry_fai = agglovar.fa.read_fai(qry_fai_filename, name='qry_id')
+
+            score_model = pav3.align.score.get_score_model(pav_params.align_score_model)
+            lc_model = pav3.align.lcmodel.get_model(pav_params.lc_model)
+
+            # Remapped records take the columns of the alignment tables and are numbered after their highest index
+            df_align_none = pl.scan_parquet(input.align_none)
+
+            max_index = df_align_none.select(pl.col('align_index').max()).collect().item()
+            start_index = max_index + 1 if max_index is not None else 0
+
+            align_seed = pav3.align.remap.get_remap_seed(
+                input.ref_mmi, input.ref_mmi_occ,
+                ref_fa_filename=ref_fa_filename,
+                score_model=score_model,
+                n_threads=threads,
+            )
+
+            df_remap, df_status = pav3.align.remap.map_insertions(
+                df_ins=pl.scan_parquet(input.intra_insdel),
+                df_qry_fai=df_qry_fai,
+                align_seed=align_seed,
+                start_index=start_index,
+                df_table=df_align_none.head(0).collect(),
+                score_model=score_model,
+                lc_model=lc_model,
+                min_mapq=pav_params.min_mapq,
+                min_len=pav_params.remap_min_len,
+                max_len=pav_params.remap_max_len,
+                max_rep_prop=pav_params.remap_max_rep_prop,
+            )
+
+            print(
+                f'Insertions mapped ({wildcards.asm_name}-{wildcards.hap}): '
+                + ', '.join(
+                    f'{status}={n:,d} ({bp:,d} bp, {n_record:,d} records)' for status, n, bp, n_record in (
+                        df_status.group_by('status')
+                        .agg(pl.len(), pl.col('qry_len').sum(), pl.col('n_record').sum())
+                        .sort('status')
+                        .rows()
+                    )
+                ),
+                flush=True
+            )
+
+            if pav_params.debug:
+                try:
+                    pav3.align.records.check_matched_bases(df_remap, ref_fa_filename, str(qry_fa_filename))
+                except Exception as e:
+                    raise ValueError(f'Failed to check matched bases in remapped insertions: {wildcards.asm_name}-{wildcards.hap}: {e}') from e
+
+            df_remap.write_parquet(output.pq)
 
 
 # Call alignment-truncating SVs.

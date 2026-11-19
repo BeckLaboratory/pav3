@@ -32,11 +32,12 @@ set-resources:
   - align_map:mem_mb=49152
   - align_map:runtime=720
   - align_depth:mem_mb=8192
-  - align_tables:mem_mb=8192
+  - align_tables:mem_mb=20480
   - call_intra_inv:mem_mb=8192
   - call_intra_inv:runtime=240
   - call_intra_snv_insdel:mem_mb=8192
   - call_intra_snv_insdel:runtime=240
+  - call_ins_remap:mem_mb=16384
   - call_inter:mem_mb=8192
   - call_inter:runtime=240
   - call_integrate_sources:mem_mb=16384

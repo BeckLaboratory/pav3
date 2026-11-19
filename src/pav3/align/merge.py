@@ -965,6 +965,7 @@ def _to_row(rec: _WorkRecord, align_index: int) -> dict[str, Any]:
         'is_rev': rec.is_rev,
         'flags': top_row.get('flags'),
         'align_ops': op.arr_to_row(np.concatenate(op_list)),
+        'alignment_source': const.ALIGNMENT_SOURCE_MERGE,
     }
 
 
