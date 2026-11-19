@@ -43,11 +43,19 @@ https://common-changelog.org/
 
 ### Added
 - Reference minimap2 index for mapping query segments to the reference with mappy (rule `data_ref_mmi`,
-  `data/ref/ref.mmi`; not built by default targets yet). New parameter `ref_mmi` links an existing index instead of
+  `data/ref/ref.mmi`), and a table of the reference occurrence of each minimizer in the index (rule
+  `data_ref_mmi_occ`, `data/ref/ref.mmi.occ.npz`). Both are built by the `data_init` target. New parameter `ref_mmi` links an existing index instead of
   building one, after checking that its sequence names and lengths match the reference and that it is one part and
   stores sequences. PAV builds the index with `-k19 -w10` (advanced parameters `ref_mmi_k` and `ref_mmi_w`). These
   parameters can only be set in `pav.yaml`, not per assembly. Adds the `mappy` dependency (builds from source on
   Linux; needs a C compiler and zlib headers).
+- `pav3.aligner.seed`: seeding and mapping query segments against the reference minimap2 index (API only; not used by
+  the workflow yet). `AlignSeed` maps segments with mappy (genome-wide or in a reference window) and annotates each hit
+  with its unique anchors: reference minimizers in the hit that occur once in the reference and that the hit matches
+  exactly. `MinimizerOcc` reads genome-wide minimizer occurrence counts from the index (minimap2 skips high-occurrence
+  minimizers when mapping, so mapping alone cannot show that a segment is a high-copy repeat such as a mobile
+  element). Query minimizers are computed exactly as minimap2 computes them (numba port of `mm_sketch()`).
+  `AlignSeed.ref_seeds` lists the reference minimizers of a hit and marks its unique anchors.
 - `pav3.aligner`: a pairwise aligner (`PAVAligner`) that scores alignments with PAV's affine score model, including
   models with any number of affine gap pieces. Global, query-global, and local modes return alignment table-compatible
   records. Adds the `numba` dependency.

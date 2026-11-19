@@ -7,6 +7,16 @@ header (:func:`read_mmi_info`), which does not load the index.
 
 mappy loads only the first part of a multi-part index (minimap2 splits an index into parts when the reference is
 larger than its "-I" option), and it builds single-part indexes.
+
+Index layout (minimap2 ``mm_idx_dump()``, first part): magic ``MMI\2``; w, k, b (bucket bits), n_seq, and flag as
+uint32; for each sequence, a name length (uint8), name, and length (uint32); then for each of the ``2^b`` buckets, the
+number of positions of multi-occurrence minimizers (uint32), those positions (uint64 each), the number of hash
+entries (uint32), and the hash entries as (key, value) uint64 pairs. A minimizer with hash ``h`` is in bucket
+``h & (2^b - 1)`` with key ``(h >> b) << 1``, and the low bit of the key is set if it occurs once. For a single
+occurrence, the value is the position (``rid << 32 | last_base << 1 | strand``); otherwise, it is ``offset << 32 |
+count`` into the bucket's position array. The index includes every minimizer regardless of how many times it occurs
+(minimap2 skips high-occurrence minimizers when mapping, not when indexing). :func:`iter_mmi_buckets` reads the
+buckets.
 """
 
 __all__ = [
@@ -17,14 +27,17 @@ __all__ = [
     'check_mmi',
     'build_mmi',
     'link_mmi',
+    'iter_mmi_buckets',
+    'read_mmi_minimizers',
 ]
 
 import os
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import BinaryIO, Iterator, Mapping, Optional
 
+import numpy as np
 import polars as pl
 
 from .. import const
@@ -95,30 +108,161 @@ def read_mmi_info(mmi_filename: str | Path) -> MmiInfo:
     :raises ValueError: If the file is not a minimap2 index or the header is truncated.
     """
     with open(mmi_filename, 'rb') as in_file:
-        magic = in_file.read(4)
+        return _read_header(in_file, mmi_filename)
 
-        if magic != _MMI_MAGIC:
-            if magic[:2] == _GZIP_MAGIC:
-                raise ValueError(f'minimap2 index is gzipped (minimap2 and mappy read uncompressed indexes only): '
-                                 f'{mmi_filename}')
 
-            raise ValueError(f'Not a minimap2 index (no "MMI" header): {mmi_filename}')
+def iter_mmi_buckets(
+        mmi_filename: str | Path,
+        positions: bool = False,
+) -> Iterator[tuple[int, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]]:
+    """Iterate over the hash table buckets of a minimap2 index (first part).
 
-        w, k, bucket_bits, n_seq, flag = _unpack(in_file, '<5I', mmi_filename)
+    Reads one bucket at a time. Without positions, the position arrays are skipped (not read).
 
-        seq_len = dict()
+    :param mmi_filename: Index filename.
+    :param positions: If True, also return minimizer positions.
 
-        for i in range(n_seq):
-            (name_len,) = _unpack(in_file, '<B', mmi_filename)
-            name = in_file.read(name_len).decode() if name_len > 0 else f'#{i}'
-            (length,) = _unpack(in_file, '<I', mmi_filename)
+    :returns: An iterator of tuples with one element per bucket: bucket index, minimizer hashes (uint64), occurrence
+        counts (uint32), and if ``positions`` is True, an offset array (int64, length n + 1) into a position array
+        (uint64, ``rid << 32 | last_base << 1 | strand``) for each minimizer, sorted by position (otherwise, both are
+        None). Hashes are in hash table order (not sorted).
 
-            if name in seq_len:
-                raise ValueError(f'Duplicate sequence name in minimap2 index: {name}: {mmi_filename}')
+    :raises ValueError: If the file is not a minimap2 index or is truncated.
+    """
+    with open(mmi_filename, 'rb') as in_file:
+        mmi_info = _read_header(in_file, mmi_filename)
 
-            seq_len[name] = length
+        for bucket in range(1 << mmi_info.bucket_bits):
+            (n_pos,) = _unpack(in_file, '<I', mmi_filename)
+
+            if positions:
+                pos_arr = _read_array(in_file, '<u8', n_pos, mmi_filename)
+            else:
+                pos_arr = None
+                in_file.seek(8 * n_pos, os.SEEK_CUR)
+
+            (size,) = _unpack(in_file, '<I', mmi_filename)
+
+            kv = _read_array(in_file, '<u8', 2 * size, mmi_filename).reshape(-1, 2)
+            key = kv[:, 0]
+            val = kv[:, 1]
+
+            is_single = (key & np.uint64(1)).astype(bool)
+            count = np.where(is_single, np.uint64(1), val & np.uint64(0xffffffff)).astype(np.uint32)
+            hashes = ((key >> np.uint64(1)) << np.uint64(mmi_info.bucket_bits)) | np.uint64(bucket)
+
+            if not positions:
+                yield bucket, hashes, count, None, None
+                continue
+
+            offset = np.zeros(size + 1, dtype=np.int64)
+            offset[1:] = np.cumsum(count)
+            pos = np.empty(int(offset[-1]), dtype=np.uint64)
+
+            for i in range(size):
+                if is_single[i]:
+                    pos[offset[i]] = val[i]
+                else:
+                    start = int(val[i] >> np.uint64(32))
+                    pos[offset[i]:offset[i + 1]] = pos_arr[start:start + int(count[i])]
+
+            yield bucket, hashes, count, offset, pos
+
+
+def read_mmi_minimizers(mmi_filename: str | Path) -> pl.DataFrame:
+    """Read every minimizer occurrence in a minimap2 index.
+
+    Intended for small indexes (tests and debugging); the table has one row per minimizer occurrence.
+
+    :param mmi_filename: Index filename.
+
+    :returns: A table with columns "hash" (minimizer hash), "chrom", "pos" (position of the first base of the k-mer),
+        and "is_rev" (k-mer is the reverse complement of the canonical k-mer), sorted by "chrom", "pos", and "hash".
+    """
+    mmi_info = read_mmi_info(mmi_filename)
+    names = list(mmi_info.seq_len.keys())
+
+    hash_list = []
+    pos_list = []
+
+    for _, hashes, count, _, pos in iter_mmi_buckets(mmi_filename, positions=True):
+        hash_list.append(np.repeat(hashes, count))
+        pos_list.append(pos)
+
+    hashes = np.concatenate(hash_list) if hash_list else np.zeros(0, dtype=np.uint64)
+    pos = np.concatenate(pos_list) if pos_list else np.zeros(0, dtype=np.uint64)
+
+    rid = (pos >> np.uint64(32)).astype(np.int64)
+    last_base = ((pos >> np.uint64(1)) & np.uint64(0x7fffffff)).astype(np.int64)
+
+    return (
+        pl.DataFrame({
+            'hash': hashes,
+            'chrom': pl.Series([names[i] for i in rid], dtype=pl.String),
+            'pos': last_base - mmi_info.k + 1,
+            'is_rev': (pos & np.uint64(1)).astype(bool),
+        })
+        .sort('chrom', 'pos', 'hash')
+    )
+
+
+def _read_header(in_file: BinaryIO, filename: str | Path) -> MmiInfo:
+    """Read an index header and leave the file at the first bucket.
+
+    :param in_file: Binary input file at the start of the index.
+    :param filename: Filename for error messages.
+
+    :returns: Index header information.
+
+    :raises ValueError: If the file is not a minimap2 index or the header is truncated.
+    """
+    magic = in_file.read(4)
+
+    if magic != _MMI_MAGIC:
+        if magic[:2] == _GZIP_MAGIC:
+            raise ValueError(f'minimap2 index is gzipped (minimap2 and mappy read uncompressed indexes only): '
+                             f'{filename}')
+
+        raise ValueError(f'Not a minimap2 index (no "MMI" header): {filename}')
+
+    w, k, bucket_bits, n_seq, flag = _unpack(in_file, '<5I', filename)
+
+    seq_len = dict()
+
+    for i in range(n_seq):
+        (name_len,) = _unpack(in_file, '<B', filename)
+        name = in_file.read(name_len).decode() if name_len > 0 else f'#{i}'
+        (length,) = _unpack(in_file, '<I', filename)
+
+        if name in seq_len:
+            raise ValueError(f'Duplicate sequence name in minimap2 index: {name}: {filename}')
+
+        seq_len[name] = length
 
     return MmiInfo(k=k, w=w, bucket_bits=bucket_bits, flag=flag, seq_len=seq_len)
+
+
+def _read_array(in_file: BinaryIO, dtype: str, count: int, filename: str | Path) -> np.ndarray:
+    """Read a numeric array from a binary file.
+
+    :param in_file: Binary input file.
+    :param dtype: Numpy data type.
+    :param count: Number of elements.
+    :param filename: Filename for error messages.
+
+    :returns: Array.
+
+    :raises ValueError: If the file ends before the array.
+    """
+    if count == 0:
+        return np.zeros(0, dtype=dtype)
+
+    arr = np.fromfile(in_file, dtype=dtype, count=count)
+
+    if arr.shape[0] != count:
+        raise ValueError(f'Truncated minimap2 index: {filename}')
+
+    return arr
 
 
 def check_mmi(
@@ -128,7 +272,7 @@ def check_mmi(
     """Check that a minimap2 index matches the reference and can be used for alignment.
 
     The index must have the same sequence names and lengths as the reference, store sequence names and sequences,
-    and be one part (all sequences in the first part).
+    not use homopolymer-compressed k-mers, and be one part (all sequences in the first part).
 
     :param mmi_info: Index header information or an index filename.
     :param ref_len: Reference sequence lengths keyed by name, or a reference FAI table with "chrom" and "len" columns.
@@ -153,6 +297,9 @@ def check_mmi(
 
     if not mmi_info.has_seq:
         raise ValueError(f'{err_head} does not store sequences (built with "--idx-no-seq")')
+
+    if mmi_info.is_hpc:
+        raise ValueError(f'{err_head} uses homopolymer-compressed k-mers (built with "-H" or a PacBio CLR preset)')
 
     missing = [name for name in ref_len if name not in mmi_info.seq_len]
     extra = [name for name in mmi_info.seq_len if name not in ref_len]

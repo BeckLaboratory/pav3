@@ -26,11 +26,13 @@ localrules: data_init
 rule data_init:
     input:
         ref_fofn='data/ref/ref.fofn',
-        ref_info='data/ref/ref_info.parquet'
+        ref_info='data/ref/ref_info.parquet',
+        ref_mmi='data/ref/ref.mmi',
+        ref_mmi_occ='data/ref/ref.mmi.occ.npz'
 
 
 # Get FASTA files.
-rule align_get_qry_fa:
+rule data_qry_fa:
     input:
         fa=lambda wildcards: pav3.pipeline.get_rule_input_list(
             wildcards.asm_name, wildcards.hap, ASM_TABLE
@@ -81,7 +83,7 @@ rule align_get_qry_fa:
 
 
 # Reference info table
-rule data_ref_info_table:
+rule data_ref_info:
     input:
         fofn='data/ref/ref.fofn'
     output:
@@ -130,6 +132,24 @@ rule data_ref_mmi:
                 action = 'Built'
 
             print(f'Reference minimap2 index: {action}: {output.mmi} ({mmi_info})', flush=True)
+
+
+# Minimizer occurrence table for the reference minimap2 index.
+#
+# Genome-wide occurrence of each minimizer in the index (minimizers occurring at least twice), used by
+# pav3.aligner.AlignSeed to find repetitive query segments and unique anchors. Saved so jobs using the index do not
+# re-read its hash tables.
+rule data_ref_mmi_occ:
+    input:
+        mmi='data/ref/ref.mmi'
+    output:
+        npz='data/ref/ref.mmi.occ.npz'
+    run:
+        with pav3.workflow.perf.perf_log(rule, wildcards, PAV_CONFIG, ASM_TABLE):
+            occ = pav3.aligner.seed.MinimizerOcc.from_mmi(input.mmi)
+            occ.save(output.npz)
+
+            print(f'Minimizer occurrence table: {output.npz} ({occ!r})', flush=True)
 
 
 # Prepare reference FASTA.

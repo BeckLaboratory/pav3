@@ -80,9 +80,11 @@ Suitable references:
 * T2T-CHM13v2.0 (UCSC hs1), unaltered.
 
 PAV maps query segments to the reference with mappy, which uses a minimap2 index of the reference
-(`data/ref/ref.mmi`). The index is not part of the default run yet; build it with `pav3 batch data_ref_mmi`. For a
-human reference, building takes about a minute and 14 GB of memory, and the index is about 9.5 GB. To reuse an
-existing index, set `ref_mmi` in `pav.yaml`, and PAV links to it instead of building one:
+(`data/ref/ref.mmi`), and a table of how often each minimizer in the index occurs in the reference
+(`data/ref/ref.mmi.occ.npz`), which identifies repetitive segments. Both are built by the `data_init` target. For a
+human reference, the index takes about a minute and 14 GB of memory to build and is about 9.5 GB; the occurrence table
+takes about 20 seconds and 2 GB of memory and is about 380 MB. To reuse an existing index, set `ref_mmi` in
+`pav.yaml`, and PAV links to it instead of building one:
 
 ```yaml
 reference: /path/to/hs1.fa.gz
