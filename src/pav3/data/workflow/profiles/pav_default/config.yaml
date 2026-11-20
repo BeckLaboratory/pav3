@@ -39,9 +39,13 @@ set-resources:
   - call_intra_snv_insdel:mem_mb=8192
   - call_intra_snv_insdel:runtime=240
   - call_ins_remap:mem_mb=16384
+  - call_inner_snv_insdel:mem_mb=8192
   - call_inter:mem_mb=8192
   - call_inter:runtime=240
   - call_integrate_sources:mem_mb=16384
+  - call_merge_haps:mem_mb=8192
+  - call_vcf:mem_mb=16384
+  - call_vcf:runtime=240
 
 #  - align_uncompress_qry:mem_mb=4096
 #  - data_align_ref_lra_index:mem_mb=16384

@@ -56,16 +56,16 @@ __all__ = [
 
 import collections
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import polars as pl
 
 from .. import const, schema
-from ..align.remap import INS_LINK_KEY, ins_link_key_exprs
+from ..align.remap import ins_link_exprs
 
 from .call import call_interval
-from .interval import RemapInsInterval
+from .interval import RemapInsInterval, anchor_contains
 from .resources import CallerResources
 from .variant import Variant
 
@@ -78,26 +78,22 @@ REMAP_ACTION_DUP = 'DUP'
 REMAP_ACTION_NONE = 'NONE'
 """No change to the intra-alignment calls."""
 
-_KEY = list(INS_LINK_KEY)
-
 REMAP_ACTION_SCHEMA: dict[str, pl.DataType] = {
-    'var_align_index': schema.ALIGN['align_index'],
-    'var_qry_pos': schema.VARIANT['qry_pos'],
-    'var_qry_end': schema.VARIANT['qry_end'],
+    'var_index': schema.VARIANT['var_index'],
     'vartype': schema.VARIANT['vartype'],
     'action': pl.String,
     'lg_vartype': pl.String,
-    'var_index': schema.VARIANT['var_index'],
+    'lg_var_index': schema.VARIANT['var_index'],
     'dup': schema.VARIANT['dup'],
 }
 """Results of large variant calls on remapped insertions (:func:`remap_action_table`).
 
-* var_align_index, var_qry_pos, var_qry_end, vartype: Intra-alignment variant (the alignment record it was called on,
-  its query coordinates, and "INS" or "DEL"). Deletions are listed only when replaced.
+* var_index, vartype: Intra-alignment variant ("var_index" in the variant tables, and "INS" or "DEL"). Deletions are
+  listed only when replaced.
 * action: :const:`REMAP_ACTION_REPLACE`, :const:`REMAP_ACTION_DUP`, or :const:`REMAP_ACTION_NONE`.
 * lg_vartype: Type of the large variant call over the interval ("INS", "DEL", "INV", "CPX", "PATCH" if no variant
   was found or the region matches the reference, or "NULL" if the anchors cannot support the variant).
-* var_index: The replacing large variant call ("var_index" in the large variant tables), null unless replaced.
+* lg_var_index: The replacing large variant call ("var_index" in the large variant tables), null unless replaced.
 * dup: Duplicated regions for the insertion (action "DUP"), null otherwise.
 """
 
@@ -106,18 +102,18 @@ REMAP_ACTION_SCHEMA: dict[str, pl.DataType] = {
 class RemapInsCall:
     """A large variant call over a remapped insertion.
 
-    :ivar ins_key: Insertion (values of :const:`pav3.align.remap.INS_LINK_KEY`).
-    :ivar del_keys: Adjacent deletions (the same key).
+    :ivar ins_index: Insertion ("var_index").
+    :ivar del_index: Adjacent deletions ("var_index").
     :ivar variant: Large variant call over the interval.
     :ivar action: One of the `REMAP_ACTION_*` constants.
     :ivar dup: Duplicated regions (action "DUP").
     """
 
-    ins_key: tuple[int, int, int]
-    del_keys: list[tuple[int, int, int]]
+    ins_index: int
+    del_index: list[int]
     variant: Variant
     action: str
-    dup: Optional[list[dict[str, Any]]] = field(default=None)
+    dup: Optional[list[dict[str, Any]]] = None
 
 
 def call_remapped_ins(
@@ -134,8 +130,8 @@ def call_remapped_ins(
     See the module documentation for which insertions are called and what the results mean.
 
     :param caller_resources: Caller resources.
-    :param df_insdel: Intra-alignment INS/DEL calls (columns "vartype", "chrom", "pos", "end", "varlen", "qry_pos",
-        "qry_end", and "align_source").
+    :param df_insdel: Intra-alignment INS/DEL calls (columns "var_index", "id", "vartype", "chrom", "pos", "end",
+        "varlen", "qry_pos", "qry_end", and "align_source").
     :param df_remap: Remapped insertion records (:func:`pav3.align.remap.map_insertions`).
     :param df_td: Tandem duplication tests of the remapped insertions (:const:`pav3.call.td.TD_SCHEMA`).
     :param local_min: Copies within max(insertion length, this distance) of the insertion site are local.
@@ -143,9 +139,9 @@ def call_remapped_ins(
     :param inter_variants: Large variant calls between alignment records. Insertions on their aligned segments or
         inside their reference regions are not called.
 
-    :returns: One call per insertion called, in insertion order.
+    :returns: One call per insertion called, in "var_index" order of the insertions.
     """
-    df_insdel = df_insdel.lazy().with_columns(ins_link_key_exprs())
+    df_insdel = df_insdel.lazy().with_columns(ins_link_exprs())
 
     # Passing mapped records
     df_seg_all = (
@@ -161,37 +157,43 @@ def call_remapped_ins(
     df_del = (
         df_insdel
         .filter(pl.col('vartype') == 'DEL')
-        .select(*_KEY, 'chrom', 'pos', 'end')
+        .select('var_index', 'var_align_index', 'chrom', 'pos', 'end')
     )
 
     df_ins = (
         df_insdel
         .filter(pl.col('vartype') == 'INS')
-        .select(*_KEY, 'chrom', 'pos', 'varlen')
-        .join(df_seg_all.lazy().select(_KEY).unique(), on=_KEY, how='semi')
+        .select('var_index', 'var_align_index', 'var_qry_pos', 'var_qry_end', 'chrom', 'pos', 'varlen')
+        .join(df_seg_all.lazy().select('var_index').unique(), on='var_index', how='semi')
         .join(
-            df_td.lazy().select(*_KEY, 'td_status'),
-            on=_KEY, how='left'
+            df_td.lazy().select('var_index', 'td_status'),
+            on='var_index', how='left'
         )
+        .sort('var_index')  # Calls are returned in this order (joins do not keep row order)
         .collect()
     )
 
-    del_dict: dict[tuple[int, str, int], list[dict[str, Any]]] = {}
+    # Deletions by the record they were called on and their start and end (the record determines the chromosome)
+    del_dict: dict[tuple[int, int], list[dict[str, Any]]] = {}
 
     for row in df_del.join(
-            df_ins.lazy().select(pl.col('var_align_index'), 'chrom').unique(),
-            on=['var_align_index', 'chrom'], how='semi'
+            df_ins.lazy().select('var_align_index').unique(), on='var_align_index', how='semi'
     ).collect().iter_rows(named=True):
         for site in (row['pos'], row['end']):
-            del_dict.setdefault((row['var_align_index'], row['chrom'], site), []).append(row)
+            del_dict.setdefault((row['var_align_index'], site), []).append(row)
 
-    seg_dict = df_seg_all.sort(_KEY + ['qry_pos']).partition_by(_KEY, as_dict=True, maintain_order=True)
+    seg_dict = {
+        key[0]: df for key, df in (
+            df_seg_all.sort('var_index', 'qry_pos').partition_by('var_index', as_dict=True, maintain_order=True)
+            .items()
+        )
+    }
 
     # Deletions adjacent to more than one insertion
     del_count = collections.Counter(
-        tuple(row[col] for col in _KEY)
+        row['var_index']
         for ins in df_ins.iter_rows(named=True)
-        for row in del_dict.get((ins['var_align_index'], ins['chrom'], ins['pos']), [])
+        for row in del_dict.get((ins['var_align_index'], ins['pos']), [])
     )
 
     # Large variant calls: aligned segments and reference regions
@@ -201,14 +203,13 @@ def call_remapped_ins(
     call_list = []
 
     for ins in df_ins.iter_rows(named=True):
-        ins_key = tuple(ins[col] for col in _KEY)
-        del_list = del_dict.get((ins['var_align_index'], ins['chrom'], ins['pos']), [])
-        df_seg = seg_dict[ins_key]
+        del_list = del_dict.get((ins['var_align_index'], ins['pos']), [])
+        df_seg = seg_dict[ins['var_index']]
 
         if ins['td_status'] == 'TD':
             continue
 
-        if any(del_count[tuple(row[col] for col in _KEY)] > 1 for row in del_list):
+        if any(del_count[row['var_index']] > 1 for row in del_list):
             continue
 
         if ins['var_align_index'] in inter_index or any(
@@ -221,13 +222,13 @@ def call_remapped_ins(
         if not del_list and is_local.all():
             continue
 
-        call_list.append((ins, ins_key, del_list, df_seg.filter(~is_local)))
+        call_list.append((ins, del_list, df_seg, df_seg.filter(~is_local)))
 
     if not call_list:
         return []
 
     # Anchoring records
-    anchor_index = {ins['var_align_index'] for ins, _, _, _ in call_list}
+    anchor_index = {ins['var_align_index'] for ins, *_ in call_list}
 
     anchor_dict = {
         name: {
@@ -247,18 +248,16 @@ def call_remapped_ins(
     # Call
     remap_call_list = []
 
-    for ins, ins_key, del_list, df_seg_distal in call_list:
-        df_seg = seg_dict[ins_key]
+    for ins, del_list, df_seg, df_seg_distal in call_list:
         ref_pos = min([ins['pos']] + [row['pos'] for row in del_list])
         ref_end = max([ins['pos']] + [row['end'] for row in del_list])
 
-        anchors = [anchor_dict[name].get(ins['var_align_index']) for name in ('qry', 'qryref', 'none')]
+        anchor_qry, anchor_qryref, anchor_none = anchors = [
+            anchor_dict[name].get(ins['var_align_index']) for name in ('qry', 'qryref', 'none')
+        ]
 
         if any(
-                anchor is None or not (
-                    anchor['pos'] < ref_pos and ref_end < anchor['end']
-                    and anchor['qry_pos'] < ins['var_qry_pos'] and ins['var_qry_end'] < anchor['qry_end']
-                )
+                anchor is None or not anchor_contains(anchor, ref_pos, ref_end, ins['var_qry_pos'], ins['var_qry_end'])
                 for anchor in anchors
         ):
             # Trimmed from its record (or at the end of it)
@@ -269,23 +268,24 @@ def call_remapped_ins(
             ref_end=ref_end,
             qry_pos=ins['var_qry_pos'],
             qry_end=ins['var_qry_end'],
-            anchor_qry=anchors[0],
-            anchor_qryref=anchors[1],
-            anchor_none=anchors[2],
+            anchor_qry=anchor_qry,
+            anchor_qryref=anchor_qryref,
+            anchor_none=anchor_none,
             df_seg=df_seg,
             caller_resources=caller_resources,
         )
 
         variant = call_interval(interval, caller_resources)
 
-        del_keys = [tuple(row[col] for col in _KEY) for row in del_list]
+        ins_index = ins['var_index']
+        del_index = [row['var_index'] for row in del_list]
 
         if interval.qry_aligned_prop < min_aligned_prop:
-            remap_call_list.append(RemapInsCall(ins_key, del_keys, variant, REMAP_ACTION_NONE))
+            remap_call_list.append(RemapInsCall(ins_index, del_index, variant, REMAP_ACTION_NONE))
             continue
 
         if variant.is_variant and not variant.is_patch and variant.vartype in {'CPX', 'INV'}:
-            remap_call_list.append(RemapInsCall(ins_key, del_keys, variant, REMAP_ACTION_REPLACE))
+            remap_call_list.append(RemapInsCall(ins_index, del_index, variant, REMAP_ACTION_REPLACE))
             continue
 
         dup = None
@@ -297,7 +297,7 @@ def call_remapped_ins(
             ]
 
         remap_call_list.append(RemapInsCall(
-            ins_key, del_keys, variant, REMAP_ACTION_DUP if dup else REMAP_ACTION_NONE, dup if dup else None
+            ins_index, del_index, variant, REMAP_ACTION_DUP if dup else REMAP_ACTION_NONE, dup or None
         ))
 
     return remap_call_list
@@ -331,16 +331,16 @@ def remap_action_table(
         if is_replace and variant.var_index is None:
             raise ValueError(f'Variant replacing a remapped insertion has no "var_index": {variant}')
 
-        for key, vartype in [(remap_call.ins_key, 'INS')] + [(key, 'DEL') for key in remap_call.del_keys]:
-            if vartype == 'DEL' and not is_replace:
-                continue
+        # Deletions are listed only when replaced
+        del_index = remap_call.del_index if is_replace else []
 
+        for var_index, vartype in [(remap_call.ins_index, 'INS')] + [(var_index, 'DEL') for var_index in del_index]:
             rows.append({
-                **dict(zip(_KEY, key)),
+                'var_index': var_index,
                 'vartype': vartype,
                 'action': remap_call.action,
                 'lg_vartype': lg_vartype,
-                'var_index': variant.var_index if is_replace else None,
+                'lg_var_index': variant.var_index if is_replace else None,
                 'dup': remap_call.dup if vartype == 'INS' else None,
             })
 
@@ -400,7 +400,7 @@ def _inter_exclusions(
     inter_index = set()
     inter_region = collections.defaultdict(list)
 
-    for variant in (inter_variants if inter_variants is not None else []):
+    for variant in (inter_variants if inter_variants is not None else ()):
         if variant.is_null or variant.is_patch:
             continue
 
@@ -426,7 +426,7 @@ def apply_remap_action(
     "DUP" get the duplicated regions unless they already have regions (a tandem duplication,
     :func:`pav3.call.td.apply_td`). The subtype is not set here (:func:`pav3.call.integrate.set_ins_dup_subtype`).
 
-    :param df: Intra-alignment INS/DEL calls.
+    :param df: Intra-alignment INS/DEL calls ("var_index" and "vartype").
     :param df_action: Results of large variant calls over remapped insertions (:const:`REMAP_ACTION_SCHEMA`).
 
     :returns: `df` without the replaced calls and with "dup" ("dup" is added as a null column if missing).
@@ -441,16 +441,15 @@ def apply_remap_action(
 
     return (
         df
-        .with_columns(ins_link_key_exprs())
         .join(
-            df_action.filter(pl.col('action') == REMAP_ACTION_REPLACE).select(*_KEY, 'vartype'),
-            on=_KEY + ['vartype'], how='anti', maintain_order='left',
+            df_action.filter(pl.col('action') == REMAP_ACTION_REPLACE).select('var_index'),
+            on='var_index', how='anti', maintain_order='left',
         )
         .join(
             df_action.filter(pl.col('action') == REMAP_ACTION_DUP).select(
-                *_KEY, 'vartype', pl.col('dup').alias('_remap_dup')
+                'var_index', pl.col('dup').alias('_remap_dup')
             ),
-            on=_KEY + ['vartype'], how='left', maintain_order='left',
+            on='var_index', how='left', maintain_order='left',
         )
         .with_columns(
             pl.when(pl.col('dup').list.len().fill_null(0) > 0)

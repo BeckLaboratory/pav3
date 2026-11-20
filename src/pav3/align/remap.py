@@ -42,8 +42,7 @@ __all__ = [
     'UNALIGNED_SEGMENT_SCHEMA',
     'REMAP_STATUS_SCHEMA',
     'INS_LINK_SCHEMA',
-    'INS_LINK_KEY',
-    'ins_link_key_exprs',
+    'ins_link_exprs',
     'get_remap_seed',
     'get_unaligned_segments',
     'map_seqs',
@@ -111,6 +110,7 @@ SITE_ALT_QRY_PROP: float = 0.9
 proportion of its query bases (:func:`map_seqs`)."""
 
 INS_LINK_SCHEMA: dict[str, pl.DataType] = {
+    'var_index': schema.VARIANT['var_index'],
     'var_id': schema.VARIANT['id'],
     'var_align_index': schema.ALIGN['align_index'],
     'var_qry_pos': schema.VARIANT['qry_pos'],
@@ -118,17 +118,15 @@ INS_LINK_SCHEMA: dict[str, pl.DataType] = {
 }
 """Columns linking remapped insertion records to the insertion (:func:`map_insertions`).
 
-An intra-alignment variant is identified by the alignment record it was called on and its query coordinates
-("var_align_index", "var_qry_pos", "var_qry_end"). "var_id" is the variant ID before integration, which may be
-versioned when variant calls are integrated.
+The insertion is identified by its "var_index", which it keeps in the final call tables (IDs may be versioned when
+variant calls are integrated, after these records are written). The other columns describe the insertion.
 
+* var_index: Variant index of the insertion ("var_index" in the variant tables).
 * var_id: Variant ID (unversioned).
 * var_align_index: Alignment index of the record the insertion was called on.
 * var_qry_pos, var_qry_end: Query coordinates of the inserted bases (forward query orientation).
 """
 
-INS_LINK_KEY: tuple[str, ...] = ('var_align_index', 'var_qry_pos', 'var_qry_end')
-"""Columns of :const:`INS_LINK_SCHEMA` identifying an intra-alignment variant (see :func:`ins_link_key_exprs`)."""
 
 _STATUS_MAPPED = 'MAPPED'
 _STATUS_NO_HIT = 'NO_HIT'
@@ -141,13 +139,15 @@ _FLAG_REV = 0x10
 _FLAG_SUPPL = 0x800
 
 
-def ins_link_key_exprs() -> list[pl.Expr]:
-    """Get expressions for the :const:`INS_LINK_KEY` columns of an intra-alignment variant table.
+def ins_link_exprs() -> list[pl.Expr]:
+    """Get expressions for the :const:`INS_LINK_SCHEMA` columns of an intra-alignment variant table.
 
-    :returns: Expressions for "var_align_index", "var_qry_pos", and "var_qry_end" from the "align_source", "qry_pos",
-        and "qry_end" columns of an intra-alignment variant table.
+    :returns: Expressions for "var_index", "var_id", "var_align_index", "var_qry_pos", and "var_qry_end" from the
+        "var_index", "id", "align_source", "qry_pos", and "qry_end" columns of an intra-alignment variant table.
     """
     return [
+        pl.col('var_index').cast(INS_LINK_SCHEMA['var_index']).alias('var_index'),
+        pl.col('id').cast(INS_LINK_SCHEMA['var_id']).alias('var_id'),
         pl.col('align_source').list.first().cast(INS_LINK_SCHEMA['var_align_index']).alias('var_align_index'),
         pl.col('qry_pos').cast(INS_LINK_SCHEMA['var_qry_pos']).alias('var_qry_pos'),
         pl.col('qry_end').cast(INS_LINK_SCHEMA['var_qry_end']).alias('var_qry_end'),
@@ -495,8 +495,8 @@ def map_insertions(
     `start_index`, and columns linking them to the insertion (:const:`INS_LINK_SCHEMA`).
 
     :param df_ins: Intra-alignment variant table with insertions (other variant types and insertions shorter than
-        `min_len` are ignored). Requires columns "id", "vartype", "varlen", "chrom", "pos", "qry_id", "qry_pos",
-        "qry_end", "qry_rev", "align_source", and "seq".
+        `min_len` are ignored). Requires columns "var_index", "id", "vartype", "varlen", "chrom", "pos", "qry_id",
+        "qry_pos", "qry_end", "qry_rev", "align_source", and "seq".
     :param df_qry_fai: Query sequence lengths ("qry_id" and "len").
     :param align_seed: Seed object (see :func:`get_remap_seed`).
     :param start_index: First alignment index for records (one more than the highest index in the alignment tables).
@@ -522,15 +522,14 @@ def map_insertions(
             pl.col('varlen') >= min_len,
         )
         .select(
-            pl.col('id').alias('var_id'),
-            *ins_link_key_exprs(),
+            *ins_link_exprs(),
             pl.col('qry_id'),
             'qry_rev',
             'seq',
             'chrom',
             'pos',
         )
-        .sort('qry_id', 'var_qry_pos', 'var_align_index')
+        .sort('qry_id', 'var_qry_pos', 'var_align_index', 'var_index')
         .collect()
     )
 

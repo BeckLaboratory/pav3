@@ -331,7 +331,7 @@ def test_map_insertions(data):
         ins('ins_multi_b', *data.seg_pos['multi'], False, 6, site=('chr2', 60_000)),
         ins('ins_short', fwd_pos, fwd_pos + 40, False, 0),  # Shorter than the minimum length
         ins('del', fwd_pos, fwd_pos + 1, False, 0, vartype='DEL'),
-    ])
+    ]).with_row_index('var_index')
 
     start_index = 100
 
@@ -404,7 +404,7 @@ def test_map_insertions_repeat(data):
     df_ins = pl.DataFrame([{
         'id': 'ins_rep', 'vartype': 'INS', 'varlen': qry_end - qry_pos, 'chrom': 'chr1', 'pos': 1000, 'qry_id': 'q1',
         'qry_pos': qry_pos, 'qry_end': qry_end, 'qry_rev': False, 'align_source': [0], 'seq': data.qry[qry_pos:qry_end],
-    }])
+    }]).with_row_index('var_index')
 
     df_rec, df_status = remap.map_insertions(
         df_ins=df_ins, df_qry_fai=data.df_qry_fai, align_seed=data.seed(), start_index=0,

@@ -99,7 +99,7 @@ import polars as pl
 import pysam
 
 from .. import const, schema
-from ..align.remap import INS_LINK_KEY, INS_LINK_SCHEMA, ins_link_key_exprs
+from ..align.remap import INS_LINK_SCHEMA, ins_link_exprs
 from ..align.score import ScoreModel, get_score_model
 from ..aligner import AlignMode, PAVAligner
 from ..seq import rev_compl
@@ -136,8 +136,6 @@ TD_STATUS_FRAG_GAP = 'FRAG_GAP'
 TD_STATUS_DUP_LEN = 'DUP_LEN'
 """The duplicated region length differs from the aligned inserted bases by more than the tolerance."""
 
-_KEY = list(INS_LINK_KEY)
-
 TD_SCHEMA: dict[str, pl.DataType] = {
     **INS_LINK_SCHEMA,
     'td_status': pl.String,
@@ -159,7 +157,8 @@ TD_SCHEMA: dict[str, pl.DataType] = {
 }
 """Tandem duplication test of remapped insertions (:func:`annotate_td`), one row per insertion with records.
 
-* var_id, var_align_index, var_qry_pos, var_qry_end: The insertion (:const:`pav3.align.remap.INS_LINK_SCHEMA`).
+* var_index, var_id, var_align_index, var_qry_pos, var_qry_end: The insertion
+  (:const:`pav3.align.remap.INS_LINK_SCHEMA`).
 * td_status: "TD" or the first test that failed (`TD_STATUS_*` constants).
 * n_frag: Number of remapped records.
 * n_drop: Filtered records left out of the test because they are on another reference sequence or far from the site
@@ -208,7 +207,7 @@ def annotate_td(
         it (see the module documentation). If None, such fragments fail the site test.
     :param abut_band: Band width of the alignments testing copies next to the site.
 
-    :returns: One row per insertion with remapped records (:const:`TD_SCHEMA`), ordered by the insertion key.
+    :returns: One row per insertion with remapped records (:const:`TD_SCHEMA`), ordered by "var_index".
     """
     score_model = get_score_model(score_model)
     gap_limit = score_model.gap(max_gap_len)
@@ -218,7 +217,7 @@ def annotate_td(
     df_rec = (
         df_remap.lazy()
         .select(
-            *INS_LINK_SCHEMA.keys(),
+            *[pl.col(col).cast(dtype) for col, dtype in INS_LINK_SCHEMA.items()],
             'chrom', 'pos', 'end', 'is_rev', 'qry_pos', 'qry_end',
             (pl.col('filter').list.len() > 0).alias('is_filtered'),
         )
@@ -233,19 +232,20 @@ def annotate_td(
         df_insdel
         .filter(pl.col('vartype') == 'INS')
         .select(
-            *ins_link_key_exprs(),
+            *ins_link_exprs(),
             'chrom', 'pos', 'varlen', 'qry_rev',
             pl.col('seq') if ref_fa_filename is not None else pl.lit(None, dtype=pl.String).alias('seq'),
         )
-        .join(df_rec.lazy().select(_KEY).unique(), on=_KEY, how='semi')
+        .join(df_rec.lazy().select('var_index').unique(), on='var_index', how='semi')
     )
 
     # Deletions called on the same record that start or end at the insertion site
     df_del = (
         df_insdel
         .filter(pl.col('vartype') == 'DEL')
+        .with_columns(ins_link_exprs())
         .select(
-            ins_link_key_exprs()[0],  # Alignment record the deletion was called on
+            'var_align_index',  # Alignment record the deletion was called on
             'chrom',
             pl.col('pos').alias('_del_pos'),
             pl.col('end').alias('_del_end'),
@@ -260,20 +260,18 @@ def annotate_td(
             df_ins.join(df_del, left_on=['var_align_index', 'chrom', 'pos'],
                         right_on=['var_align_index', 'chrom', '_del_end']),
         ], how='diagonal')
-        .group_by(_KEY)
+        .group_by('var_index')
         .agg(pl.col('_del_len'))
     )
 
     df_ins = (
         df_ins
-        .join(df_del_adj, on=_KEY, how='left')
+        .join(df_del_adj, on='var_index', how='left')
         .with_columns(pl.col('_del_len').fill_null([]))
         .collect()
     )
 
-    ins_dict = {
-        tuple(row[col] for col in _KEY): row for row in df_ins.iter_rows(named=True)
-    }
+    ins_dict = {row['var_index']: row for row in df_ins.iter_rows(named=True)}
 
     # Test each insertion
     rows = []
@@ -283,15 +281,16 @@ def annotate_td(
     ) as ref_fa:
         abut = _AbutTest(ref_fa, score_model, abut_band, gap_limit) if ref_fa is not None else None
 
-        for key, frag_list in df_rec.sort(_KEY + ['qry_pos', 'qry_end']).rows_by_key(_KEY, named=True).items():
-            ins = ins_dict.get(key)
+        df_rec = df_rec.sort('var_index', 'qry_pos', 'qry_end')
+
+        for var_index, frag_list in df_rec.rows_by_key('var_index', named=True, include_key=True).items():
+            ins = ins_dict.get(var_index)
 
             if ins is None:
-                raise ValueError(f'Remapped records do not match an insertion: {dict(zip(_KEY, key))}')
+                raise ValueError(f'Remapped records do not match an insertion: var_index={var_index}')
 
             rows.append({
-                'var_id': frag_list[0]['var_id'],
-                **dict(zip(_KEY, key)),
+                **{col: frag_list[0][col] for col in INS_LINK_SCHEMA.keys()},
                 **_test_td_retry(ins, frag_list, score_model, gap_limit, site_prop, site_max, abut),
             })
 
@@ -561,13 +560,12 @@ def apply_td(
         df_td.lazy()
         .filter(pl.col('td_status') == TD_STATUS_TD)
         .select(
-            *_KEY,
-            pl.lit('INS').alias('vartype'),
+            'var_index',
             pl.col('dup').list.first().struct.field('chrom').alias('chrom'),  # TD regions are on the insertion's chrom
             pl.col('dup'),
         )
         .select(
-            *_KEY, 'vartype',
+            'var_index',
             ins_dup_subtype_expr().alias('_td_varsubtype'),
             pl.col('dup').alias('_td_dup'),
         )
@@ -575,8 +573,7 @@ def apply_td(
 
     return (
         df
-        .with_columns(ins_link_key_exprs())
-        .join(df_td, on=_KEY + ['vartype'], how='left', maintain_order='left')
+        .join(df_td, on='var_index', how='left', maintain_order='left')
         .with_columns(
             pl.coalesce('_td_varsubtype', 'varsubtype').alias('varsubtype'),
             pl.coalesce('_td_dup', 'dup').alias('dup'),

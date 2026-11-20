@@ -32,6 +32,8 @@ __all__ = [
     'ALIGNMENT_SOURCE_MERGE',
     'ALIGNMENT_SOURCE_UNALIGNED',
     'ALIGNMENT_SOURCE_INS',
+    'VAR_INDEX_SOURCE_SHIFT',
+    'VAR_INDEX_SOURCE',
     'DUP_SUBTYPE_DISPERSED',
     'DUP_SUBTYPE_TANDEM',
     'DUP_SUBTYPE_INV',
@@ -198,6 +200,36 @@ ALIGNMENT_SOURCE_UNALIGNED: int = 2
 
 ALIGNMENT_SOURCE_INS: int = 3
 """Alignment record for inserted sequence of an intra-alignment insertion, mapped by PAV (pav3.align.remap)."""
+
+
+#
+# Variant index ("var_index" column of variant tables)
+#
+# Every variant in a haplotype's call tables has a "var_index" unique across all variant types and sources. It is
+# assigned when the variant is called, before IDs are versioned at integration, so tables written before integration
+# (e.g. remapped insertion records) link to variants by "var_index". Each source numbers its variants in its own range:
+# the source code is in the high bits (VAR_INDEX_SOURCE_SHIFT) and the variant's number in the low bits.
+#
+
+VAR_INDEX_SOURCE_SHIFT: int = 28
+"""Bit position of the source code in "var_index". A source can number up to 2^28 (268,435,456) variants."""
+
+VAR_INDEX_SOURCE: dict[str, int] = {
+    'inter': 0,
+    'intra_snv': 1,
+    'intra_insdel': 2,
+    'intra_inv': 3,
+    'inner_snv': 4,
+    'inner_insdel': 5,
+    'derived': 6,
+}
+"""Source codes of "var_index" by variant source.
+
+* inter: Large variant calls (pav3.lgsv), all variant types.
+* intra_snv, intra_insdel, intra_inv: Intra-alignment variants.
+* inner_snv, inner_insdel: Variants called on remapped insertion records (inner variants).
+* derived: Variants derived from other calls at integration (pav3.call.integrate).
+"""
 
 
 #

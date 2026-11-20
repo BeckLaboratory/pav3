@@ -63,6 +63,17 @@ https://common-changelog.org/
   it, written to `INFO/SUBTYPE` (was `TD` for tandem duplications and none otherwise). Inverted duplications are
   written as `<DUP:INV>` or `<DUP:TANDEM:INV>` (was `<DUP:INVDUP>`), and duplications from overlapping anchors of a
   complex variant as `<DUP:TANDEM>` (was `<DUP>`).
+- **Breaking:** Every variant has a `var_index`, unique across all variant types and sources in a haplotype's call
+  tables (was set only on large variant calls). It is assigned when the variant is called, before IDs are versioned at
+  integration, and it does not change at integration, so tables written before integration link to variants by
+  `var_index`: remapped insertion records (`ins_remapped.parquet`), the remapped insertion action table, and the large
+  variant segment and reference trace tables. The variant source is in the high bits (`pav3.const.VAR_INDEX_SOURCE`,
+  decoded by `pav3.call.util.var_index_source_expr`), and each source numbers its variants in a deterministic order, so
+  variants called from the same alignments get the same index. SNV call tables now have `var_index`. In merged
+  callsets, `mg_src` entries carry the source variant's `var_index` (was its row number in the haplotype table), and
+  the lead variant's `var_index` column is dropped (it was not unique in the merged callset). Merging fails if a
+  haplotype call table has a null or repeated `var_index` (tables written before this change): re-run integration
+  (`call_integrate_sources`).
 - **Breaking:** VCF `INFO/SVCLAIM` is `D` (abundance) for `<DUP>`, `<DUP:INV>`, and `<DUP:TANDEM:INV>` (was `J`). An
   adjacency claim on a duplication asserts that the end of the duplicated region is joined to its start, which is
   not true of a dispersed or inverted copy. `<DEL>` and `<DUP:TANDEM>` keep `J`.
@@ -71,8 +82,9 @@ https://common-changelog.org/
 - Remapped insertions: the inserted sequence of intra-alignment insertions (at least 50 bp) is mapped to the
   reference in query orientation (new rule `call_ins_remap`, parameter `ins_remap`, on by default) and written to
   `results/{asm_name}/align/{hap}/ins_remapped.parquet` as alignment records (`alignment_source` 3, alignment indexes
-  after the highest index in the alignment tables) with columns linking each record to its insertion (`var_id`,
-  `var_align_index`, `var_qry_pos`, `var_qry_end`). Among equally scoring alignments of the inserted sequence (e.g.
+  after the highest index in the alignment tables) with columns linking each record to its insertion (`var_index`,
+  the insertion's index in the call tables, and `var_id`, `var_align_index`, `var_qry_pos`, `var_qry_end` describing
+  it). Among equally scoring alignments of the inserted sequence (e.g.
   the copies of a tandem repeat array), the one in the same orientation with an end nearest the insertion site is
   used. Insertions are mapped with the rule's threads (4 in the default profile).
 - Tandem duplications of remapped insertions: an insertion whose sequence maps in one record next to its insertion
@@ -100,7 +112,8 @@ https://common-changelog.org/
   as dispersed duplications (derived `<DUP>` or `<DUP:INV>`). Calls are used only if the mapped copies cover at least
   `lg_cpx_min_aligned_prop` (0.8) of the inserted bases: inserted sequence with a small piece matching another locus is
   often a transposable element insertion matching another copy of the element. Results are in
-  `temp/{asm_name}/call_hap/inter_remap_ins_{hap}.parquet`.
+  `results/{asm_name}/call_hap/inter/inter_remap_ins_{hap}.parquet`, keyed by the intra-alignment variant's
+  `var_index` (`lg_var_index` is the replacing large variant call).
 - Large variant calling calls an inversion from an inverted alignment record that lies inside the query gap between
   the anchors (e.g. mapped unaligned query sequence) when at most 50 bp of query sequence on each side is unaligned.
 - Inner variants of remapped insertions: SNVs, insertions, and deletions are called on the remapped insertion records
@@ -109,6 +122,9 @@ https://common-changelog.org/
   filters of the call they belong to (with its `discord` IDs), and `inner` is that call's ID (the insertion, or the
   call replacing it).
 - Advanced parameters `remap_min_len`, `remap_max_len`, and `remap_max_rep_prop` for `align_remap` and `ins_remap`.
+- Integration (`call_integrate_sources`) checks the call tables it writes and fails if a variant has no `var_index` or
+  ID, if a `var_index` or ID is repeated, or if a `derived`, `inner`, or `discord` link is not the ID of a variant in
+  the tables.
 - Reference minimap2 index for mapping query segments to the reference with mappy (rule `data_ref_mmi`,
   `data/ref/ref.mmi`), and a table of the reference occurrence of each minimizer in the index (rule
   `data_ref_mmi_occ`, `data/ref/ref.mmi.occ.npz`). Both are built by the `data_init` target. New parameter `ref_mmi` links an existing index instead of
@@ -129,6 +145,14 @@ https://common-changelog.org/
   records. Adds the `numba` dependency.
 
 ### Fixed
+- Variant ID versions (`.1`, `.2`, ...) were assigned in table order among variants with the same base ID and the same
+  number of filters, which is not stable between runs (two runs from the same alignments swapped versions on about
+  12,000 INS/DEL calls per haplotype, and merging haplotypes swapped versions in the merged callsets and the VCF).
+  Ties are now broken by `var_index` in the haplotype call tables and by the lead source variant (`mg_src`) in merged
+  callsets, and merged callsets are sorted after versioning, so reruns write identical tables and VCFs.
+- The default profile sets memory for `call_merge_haps` (8 GB), `call_vcf` (16 GB), and `call_inner_snv_insdel`
+  (8 GB). They used the 2 GB default, which merging the SNVs of a human sample (2.1 GB) and writing its VCF (3.4 GB)
+  exceed.
 - Duplicated regions of large insertions (`dup`) from inverted aligned segments have `is_rev` True (was always
   unset), so duplications derived from them are `<DUP:INV>` on the same reference sequence.
 - Large variant calling skipped intervals of at least 1,000 query k-mers whose sequence matches the reference forward

@@ -192,7 +192,12 @@ Fields:
     * trace_ref: Formatted string tracing the reference structure of a complex variant.
     * align_gap: Difference in the number of bases between the query and reference sequences for inter-alignment
         inversions. Large numbers suggest a more complex arrangement than a balanced inversion.
-    * var_index: A unique index for variants within a callset.
+    * var_index: Variant index, unique across all variant types and sources of a haplotype's call tables. It is
+        assigned when the variant is called, before IDs are versioned at integration, so tables written before
+        integration link to variants by "var_index" (e.g. "var_index" of remapped insertion records and of the remapped
+        insertion action table, and the segment and reference trace tables of large variants). The source of the
+        variant is in the high bits (see `pav3.const.VAR_INDEX_SOURCE` and `pav3.call.util.var_index_source_expr`).
+        Variants called from the same alignments get the same index. Not in merged callsets (see "mg_src").
     * hom_ref: Perfect homology flanking the variant breakpoints in reference coordinates. Field "up" is the number of
         homologous bases upstream of the variant and "dn" is the number downstream.
     * hom_qry: Perfect homology flanking the variant breakpoints in query coordinates. Fields are the same as
@@ -226,7 +231,7 @@ merged into a sample callset by `pav3.workflow.call.merge_haplotypes`). They are
             * src_index: Source index (0-based input order of the merged callset).
             * sample: Sample (assembly) name the source variant came from.
             * hap: Haplotype the source variant came from.
-            * var_index: Index of the source variant within its callset ("var_index" of the source table).
+            * var_index: Index of the source variant within its callset ("var_index" of the haplotype's call table).
             * var_id: ID of the source variant within its callset.
 
     * mg_stat: List of merge statistics emitted by agglovar, one per source variant merged into the lead variant

@@ -8,10 +8,14 @@ __all__ = [
     'sort_expr',
     'qry_region_expr',
     'id_expr',
+    'id_base_expr',
+    'id_version_expr',
     'dup_subtype_expr',
     'dup_region_subtype_expr',
     'ins_dup_subtype_expr',
 ]
+
+from typing import Optional
 
 import polars as pl
 
@@ -92,6 +96,48 @@ def id_expr() -> pl.Expr:
         pl.when(pl.col('vartype').str.to_uppercase() == 'SNV')
         .then(id_snv_expr)
         .otherwise(id_nonsnv_expr)
+        .alias('id')
+    )
+
+
+def id_base_expr(
+        col: str = 'id',
+) -> pl.Expr:
+    """Get IDs without a version (".N" suffix).
+
+    :param col: ID column.
+
+    :return: Base ID expression (String, not named).
+    """
+    return pl.col(col).str.replace(r'\.[0-9]+$', '')
+
+
+def id_version_expr(
+        base_id: pl.Expr,
+        order_by: list[pl.Expr],
+        offset: Optional[pl.Expr] = None,
+) -> pl.Expr:
+    """Version IDs.
+
+    Variants sharing a base ID are numbered in `order_by` order, starting from `offset` (0 if not set). Number 0 keeps
+    the base ID, and other numbers are appended (".1", ".2", ...). Versions do not depend on table order if `order_by`
+    is unique within each base ID.
+
+    :param base_id: Base ID (unversioned).
+    :param order_by: Order of variants sharing a base ID (e.g. filter count, then a unique variant index).
+    :param offset: First version for each variant (e.g. one more than the highest version of IDs already used).
+
+    :return: Versioned ID expression, named "id".
+    """
+    version = pl.int_range(pl.len(), dtype=pl.Int64).over(base_id, order_by=order_by)
+
+    if offset is not None:
+        version = version + offset
+
+    return (
+        pl.when(version > 0)
+        .then(pl.concat_str(base_id, pl.lit('.'), version.cast(pl.String)))
+        .otherwise(base_id)
         .alias('id')
     )
 

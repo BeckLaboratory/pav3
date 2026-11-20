@@ -9,9 +9,11 @@ from typing import Optional
 import polars as pl
 import pysam
 
-from .expr import dup_region_subtype_expr, dup_subtype_expr, id_snv, id_nonsnv, ins_dup_subtype_expr
+from .expr import (
+    dup_region_subtype_expr, dup_subtype_expr, id_base_expr, id_nonsnv, id_snv, id_version_expr, ins_dup_subtype_expr,
+)
+from .util import add_var_index, sort_total
 from .. import schema
-from ..align.remap import INS_LINK_KEY, ins_link_key_exprs
 from ..lgsv.remap import REMAP_ACTION_REPLACE
 
 
@@ -127,107 +129,106 @@ def id_and_version(
 ) -> pl.LazyFrame:
     """Add and version IDs.
 
-    Add or update the "id" column filling in all missing IDs and versioning them.
+    Add or update the "id" column filling in all missing IDs and versioning them. Variants sharing a base ID are
+    versioned in order of their filter count (passing variants first), then of "var_index", so versions do not depend
+    on table order. Versions continue after the highest version of the base ID in `existing_ids`.
 
-    :param df: DataFrame to add IDs to.
+    :param df: DataFrame to add IDs to (requires "var_index").
     :param is_snv: If True, use SNV ID generation.
     :param existing_ids: List of tables with existing IDs to use for versioning.
 
     :return: Table with complete IDs.
+
+    :raises ValueError: If `df` has no "var_index" column.
     """
+    df = df.lazy()
+
     # Check columns on variant table
     col_list = df.collect_schema().names()
 
-    if 'id' not in df.collect_schema().names():
+    if 'var_index' not in col_list:
+        raise ValueError('Variant table has no "var_index" column (IDs are versioned in "var_index" order)')
+
+    if 'id' not in col_list:
         df = df.with_columns(pl.lit(None).alias('id'))
         col_list.append('id')
 
-    if 'filter' not in df.collect_schema().names():
+    if 'filter' not in col_list:
         df = df.with_columns(pl.lit([]).alias('filter'))
 
     # Fill missing IDs
-    df = (
-        df.with_columns(id_nonsnv())
-    ) if not is_snv else (
-        df.with_columns(id_snv())
-    )
+    df = df.with_columns(id_snv() if is_snv else id_nonsnv()).with_columns(id_base_expr().alias('_id_base'))
 
-    # Get base ID and version
-    df = (
-        df
-        .with_columns(
-            (
-                pl.col('id').str.extract_groups(r'([^.]*)(\.([0-9]+))?$')
-                .struct.rename_fields(['_id_base', '_', '_id_version'])
-                .struct.field('_id_base')
-            )
-        )
-        .with_columns(
-            (
-                pl.col('filter').list.len()
-                .rank(method='ordinal')
-                .over(pl.col('_id_base'))
-                - 1
-            ).alias('_id_version')
-        )
-    )
-
-    # Get maximum version for each existing ID
-    if existing_ids is None:
-        existing_ids = []
-
-    existing_ids = [  # To lazy
-        (df_existing.lazy() if isinstance(df_existing, pl.DataFrame) else df_existing)
-        for df_existing in existing_ids
-    ]
-
-    existing_ids = [  # Drop if no ID column
-        df_existing.select(pl.col('id').cast(schema.VARIANT['id'])) for df_existing in existing_ids
-        if 'id' in df_existing.collect_schema().names()
-    ]
-
+    # Next version for each base ID already used (base IDs of this table only)
     df_existing = (
-        (
-            pl.concat(existing_ids)
-            if existing_ids else pl.LazyFrame([], schema={'id': schema.VARIANT['id']})
+        pl.concat(
+            [
+                df_existing.lazy().select(pl.col('id').cast(schema.VARIANT['id']))
+                for df_existing in (existing_ids or [])
+                if 'id' in df_existing.lazy().collect_schema().names()
+            ] or [pl.LazyFrame([], schema={'id': schema.VARIANT['id']})]
         )
-        .filter(
-            pl.col('id').is_not_null()
+        .filter(pl.col('id').is_not_null())
+        .select(
+            id_base_expr().alias('_id_base'),
+            pl.col('id').str.extract(r'\.([0-9]+)$', 1).cast(pl.Int64).fill_null(0).alias('_id_version'),
         )
-        .with_columns(
-            (
-                pl.col('id').str.extract_groups(r'([^.]*)(\.([0-9]+))?$')
-                .struct.rename_fields(['_id_base', '_', '_id_version'])
-                .struct.field('_id_base', '_id_version')
-            )
-        )
-        .with_columns(
-            pl.col('_id_version').cast(pl.Int32).fill_null(0)
-        )
+        .join(df.select('_id_base').unique(), on='_id_base', how='semi')
         .group_by('_id_base')
-        .agg(
-            (pl.col('_id_version').max() + 1).alias('_id_version_existing')
-        )
+        .agg((pl.col('_id_version').max() + 1).alias('_id_version_existing'))
     )
 
     return (
         df
-        .join(
-            df_existing,
-            on='_id_base',
-            how='left',
-        )
+        .join(df_existing, on='_id_base', how='left')
         .with_columns(
-            pl.col('_id_version') + pl.col('_id_version_existing').fill_null(0)
-        )
-        .with_columns(
-            pl.when(pl.col('_id_version') > 0)
-            .then(pl.concat_str(pl.col('_id_base'), pl.lit('.'), pl.col('_id_version').cast(pl.String)))
-            .otherwise(pl.col('_id_base'))
-            .alias('id')
+            id_version_expr(
+                pl.col('_id_base'),
+                order_by=[pl.col('filter').list.len(), pl.col('var_index')],
+                offset=pl.col('_id_version_existing').fill_null(0),
+            )
         )
         .select(col_list)
     )
+
+
+def number_derived(
+        df_list: list[pl.LazyFrame | pl.DataFrame],
+        offset: int,
+) -> tuple[pl.LazyFrame, int]:
+    """Combine derived variant tables and number the variants.
+
+    Derived variants are created at integration (:func:`add_cpx_derived`, :func:`add_ins_derived`), so they are
+    numbered there ("var_index" in the "derived" range, :const:`pav3.const.VAR_INDEX_SOURCE`). They are sorted by their
+    coordinates, the variant they are derived from, and their query and alignment sources, and ties by the whole row
+    (:func:`pav3.call.util.sort_total`), so they get the same numbers each time variants are integrated from the same
+    calls.
+
+    :param df_list: Derived variant tables (concatenated diagonally). Filters are made unique and sorted.
+    :param offset: Number of derived variants numbered before these (other variant types).
+
+    :returns: A tuple of the numbered variants and the offset for the next derived variants.
+    """
+    df = (
+        pl.concat([df.lazy() for df in df_list], how='diagonal')
+        .with_columns(pl.col('filter').list.unique().list.sort())
+        .collect()
+    )
+
+    sort_cols = [
+        col for col in (
+            'chrom', 'pos', 'end', 'vartype', 'varsubtype', 'varlen', 'derived', 'qry_id', 'qry_pos', 'qry_end'
+        ) if col in df.columns
+    ]
+
+    df = sort_total(
+        df,
+        *sort_cols,
+        *([pl.col('align_source').list.first()] if 'align_source' in df.columns else []),
+        nulls_last=True,
+    )
+
+    return add_var_index(df, 'derived', offset).lazy(), offset + df.height
 
 
 def add_ins_derived(
@@ -731,8 +732,10 @@ def remap_inner_link(
     Records mapped from an intra-alignment insertion (:func:`pav3.align.remap.map_insertions`) belong to the insertion,
     or to the large variant call replacing it (:func:`pav3.lgsv.remap.apply_remap_action`).
 
-    :param df_remap: Remapped insertion records ("align_index" and :const:`pav3.align.remap.INS_LINK_SCHEMA`).
-    :param df_insdel: Intra-alignment INS/DEL calls with final IDs.
+    :param df_remap: Remapped insertion records ("align_index" and "var_index" of the insertion,
+        :const:`pav3.align.remap.INS_LINK_SCHEMA`).
+    :param df_insdel: Intra-alignment INS/DEL calls with final IDs ("var_index", "vartype", "id", "filter", and
+        "discord" if present).
     :param df_action: Results of large variant calls over remapped insertions
         (:const:`pav3.lgsv.remap.REMAP_ACTION_SCHEMA`).
     :param df_call: Large variant calls with final IDs ("var_index", "id", and "filter").
@@ -741,32 +744,34 @@ def remap_inner_link(
         variants ("_inner_discord", empty for large variant calls) of the call they belong to. Records of insertions
         with no call have null "_inner_id", "_inner_filter", and "_inner_discord".
     """
-    key = list(INS_LINK_KEY)
-
     df_insdel_discord = (
         pl.col('discord') if 'discord' in df_insdel.collect_schema().names()
         else pl.lit([], dtype=schema.VARIANT['discord']).alias('discord')
     )
 
+    # Calls are disjoint: replaced insertions are not in `df_insdel` (`pav3.lgsv.remap.apply_remap_action`)
     df_container = pl.concat([
         (
             df_insdel
-            .filter(pl.col('vartype') == 'INS')
-            .select(*ins_link_key_exprs(), 'id', 'filter', df_insdel_discord)
+            .join(df_remap.select('var_index').unique(), on='var_index', how='semi')
+            .select('var_index', 'id', 'filter', df_insdel_discord)
         ),
         (
             df_action
             .filter(pl.col('action') == REMAP_ACTION_REPLACE, pl.col('vartype') == 'INS')
-            .select(*key, 'var_index')
-            .join(df_call.select('var_index', 'id', 'filter'), on='var_index', how='inner')
-            .drop('var_index')
+            .select('var_index', 'lg_var_index')
+            .join(
+                df_call.select(pl.col('var_index').alias('lg_var_index'), 'id', 'filter'),
+                on='lg_var_index', how='inner'
+            )
+            .drop('lg_var_index')
         ),
-    ], how='diagonal').unique(key, keep='first', maintain_order=True)
+    ], how='diagonal')
 
     return (
         df_remap
-        .select('align_index', *key)
-        .join(df_container, on=key, how='left')
+        .select('align_index', 'var_index')
+        .join(df_container, on='var_index', how='left')
         .select(
             pl.col('align_index'),
             pl.col('id').alias('_inner_id'),
@@ -814,3 +819,97 @@ def apply_inner_link(
         )
         .drop('align_index', '_inner_id', '_inner_filter', '_inner_discord')
     )
+
+
+def check_call_tables(
+        tables: dict[str, pl.LazyFrame | pl.DataFrame],
+        max_report: int = 5,
+) -> None:
+    """Check the integrated call tables of one haplotype for consistency.
+
+    * Every variant has a "var_index", unique across all tables.
+    * Every variant has an ID, unique across all tables.
+    * Links to other variants ("derived", "inner", and "discord") are IDs of variants in the tables.
+
+    :param tables: Call tables by name (e.g. variant type).
+    :param max_report: Maximum number of examples reported for each problem.
+
+    :raises RuntimeError: If any check fails (all failures are reported).
+    """
+    tables = {name: df.lazy() for name, df in tables.items()}
+
+    df_index = pl.concat([
+        df.select(
+            pl.col('var_index').cast(schema.VARIANT['var_index']),
+            pl.col('id').cast(schema.VARIANT['id']),
+            pl.lit(name, dtype=pl.Categorical).alias('table'),
+        )
+        for name, df in tables.items()
+    ]).collect()
+
+    errors = []
+
+    def report(label: str, df_bad: pl.DataFrame) -> None:
+        if df_bad.height > 0:
+            errors.append(
+                f'{label}: {df_bad.height:,d} (e.g. ' + ', '.join(
+                    str(row) for row in df_bad.head(max_report).iter_rows()
+                ) + ')'
+            )
+
+    report('Missing var_index', df_index.filter(pl.col('var_index').is_null()).select('table', 'id'))
+    report(
+        'Duplicate var_index',
+        df_index.filter(pl.col('var_index').is_not_null() & pl.col('var_index').is_duplicated())
+        .sort('var_index').select('table', 'var_index', 'id')
+    )
+    report('Missing ID', df_index.filter(pl.col('id').is_null()).select('table', 'var_index'))
+    report(
+        'Duplicate ID',
+        df_index.filter(pl.col('id').is_not_null() & pl.col('id').is_duplicated()).sort('id').select('table', 'id')
+    )
+
+    # Links: one read of each table, keeping the few variants with a link
+    link_cols = ('derived', 'inner', 'discord')
+
+    def has_link(col: str) -> pl.Expr:
+        return (
+            (pl.col(col).list.len() > 0) if isinstance(schema.VARIANT[col], pl.List) else pl.col(col).is_not_null()
+        ).fill_null(False)
+
+    df_link_list = []
+
+    for name, df in tables.items():
+        cols = [col for col in link_cols if col in df.collect_schema().names()]
+
+        if cols:
+            df_link_list.append(
+                df.select(
+                    pl.col('id').cast(schema.VARIANT['id']),
+                    *[pl.col(col).cast(schema.VARIANT[col]) for col in cols],
+                    pl.lit(name).alias('table'),
+                )
+                .filter(pl.any_horizontal(has_link(col) for col in cols))
+                .collect()
+            )
+
+    df_link = pl.concat(df_link_list, how='diagonal') if df_link_list else pl.DataFrame()
+
+    for col in link_cols:
+        if col not in df_link.columns:
+            continue
+
+        df_col = df_link.select('table', 'id', pl.col(col).alias('_link'))
+
+        if isinstance(schema.VARIANT[col], pl.List):
+            df_col = df_col.explode('_link')
+
+        report(
+            f'Unresolved "{col}" link',
+            df_col
+            .filter(pl.col('_link').is_not_null())
+            .join(df_index.select('id'), left_on='_link', right_on='id', how='anti')
+        )
+
+    if errors:
+        raise RuntimeError('Integrated call tables are not consistent:\n' + '\n'.join(errors))

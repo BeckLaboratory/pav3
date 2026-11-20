@@ -28,6 +28,7 @@ import Bio.Seq
 import Bio.SeqIO
 import numpy as np
 import polars as pl
+import pysam
 
 from .. import schema
 
@@ -43,7 +44,7 @@ from ..params import PavParams
 from ..seq import LRUSequenceCache
 
 from . import expr
-from .util import COMPL_TR_FROM, COMPL_TR_TO
+from .util import COMPL_TR_FROM, COMPL_TR_TO, add_var_index, sort_total
 
 
 # Tag variants called with this source
@@ -52,6 +53,36 @@ CALL_SOURCE: str = 'INTRA'
 
 DEFAULT_BATCH_SIZE: int = 5_000_000
 """Default batch size for variant table accumulation."""
+
+
+class _SeqWindow:
+    """Bases of a sequence region indexed by coordinates in the whole sequence.
+
+    An index or a slice (start and end, no step) must be inside the region.
+
+    :param seq: Region sequence.
+    :param offset: Position of the region's first base in the whole sequence.
+    """
+
+    __slots__ = ('_seq', '_offset')
+
+    def __init__(self, seq: str, offset: int) -> None:
+        self._seq = seq
+        self._offset = offset
+
+    def __getitem__(self, key: int | slice) -> str:
+        end = self._offset + len(self._seq)
+
+        if isinstance(key, slice):
+            if key.step is not None or not (self._offset <= key.start <= key.stop <= end):
+                raise IndexError(f'Slice {key.start}:{key.stop} is outside sequence region {self._offset}-{end}')
+
+            return self._seq[key.start - self._offset:key.stop - self._offset]
+
+        if not self._offset <= key < end:
+            raise IndexError(f'Position {key} is outside sequence region {self._offset}-{end}')
+
+        return self._seq[key - self._offset]
 
 
 def variant_tables_snv_insdel(
@@ -63,6 +94,7 @@ def variant_tables_snv_insdel(
         sink_insdel: Optional[Path | str] = None,
         temp_dir_name: Optional[str] = None,
         pav_params: Optional[PavParams] = None,
+        source: str = 'intra',
 ) -> Optional[tuple[pl.DataFrame, pl.DataFrame]]:
     """Call variants from alignment operations.
 
@@ -76,7 +108,9 @@ def variant_tables_snv_insdel(
     This is required when `batch` is set, because temporary files expire when the function returns.
 
     Variant sort order within each chromosome: position (pos), alternate base (alt, SNVs) or end position
-    (end, non-SNV), alignment score (highest first), query ID (qry_id), and query position (qry_pos).
+    (end, non-SNV), alignment score (highest first), query ID (qry_id), query position (qry_pos), variant type
+    (INS/DEL), and alignment index. The order is total, so variants are numbered ("var_index") the same way each time
+    they are called from the same alignments.
 
     :param df_align: Assembly alignments before alignment trimming.
     :param ref_fa_filename: Reference FASTA file name.
@@ -88,6 +122,8 @@ def variant_tables_snv_insdel(
     :param sink_insdel: Path to write the final INS/DEL parquet. Required when `batch` is set.
     :param temp_dir_name: Parent directory for temporary files when `batch` is set. Defaults to the system temp dir.
     :param pav_params: PAV parameters.
+    :param source: Source of the variants for numbering them ("var_index", see :const:`pav3.const.VAR_INDEX_SOURCE`):
+        "intra" (alignment records) or "inner" (remapped insertion records).
 
     :returns: Tuple of (df_snv, df_insdel) DataFrames when no sink paths are provided, else None.
     """
@@ -96,6 +132,9 @@ def variant_tables_snv_insdel(
         pav_params = PavParams()
 
     debug = pav_params.debug
+
+    if source not in {'intra', 'inner'}:
+        raise ValueError(f'Unknown variant source: "{source}" (expected "intra" or "inner")')
 
     score_model = get_score_model(pav_params.align_score_model)
 
@@ -133,12 +172,12 @@ def variant_tables_snv_insdel(
 
     # Sort orders (include _align_score for tie-breaking; it is dropped before output)
     sort_order_snv = {
-        'by': ['pos', 'alt', 'var_score', '_align_score', 'qry_id', 'qry_pos'],
-        'descending': [False, False, True, True, False, False],
+        'by': ['pos', 'alt', 'var_score', '_align_score', 'qry_id', 'qry_pos', pl.col('align_source').list.first()],
+        'descending': [False, False, True, True, False, False, False],
     }
     sort_order_insdel = {
-        'by': ['pos', 'end', '_align_score', 'qry_id', 'qry_pos'],
-        'descending': [False, False, True, False, False],
+        'by': ['pos', 'end', '_align_score', 'qry_id', 'qry_pos', 'vartype', pl.col('align_source').list.first()],
+        'descending': [False, False, True, False, False, False, False],
     }
 
     # Helper functions that build the lazy chain for each variant type.
@@ -274,7 +313,7 @@ def variant_tables_snv_insdel(
     with (
         (TempDirContainer(temp_dir_name, prefix='call_intra_') if batch_size > 0 else NullContext()) as temp_dir,
         LRUSequenceCache(ref_fa_filename, 1) as ref_cache,
-        LRUSequenceCache(qry_fa_filename, 10) as qry_cache,
+        pysam.FastaFile(str(qry_fa_filename)) as qry_fa,
     ):
         for chrom in chrom_list:
             if debug:
@@ -302,8 +341,10 @@ def variant_tables_snv_insdel(
                 if debug:
                     print(f'* {chrom}: index={index}, qry_id={qry_id}, is_rev={is_rev}, pos={pos}')
 
-                seq_qry = qry_cache[qry_id]
-                qry_len = len(seq_qry)
+                # Query bases of the record only. Whole query sequences are not cached: records of remapped insertions
+                # (inner variants) come from many query sequences on each reference sequence.
+                seq_qry = _SeqWindow(qry_fa.fetch(qry_id, row['qry_pos'], row['qry_end']), row['qry_pos'])
+                qry_len = qry_fa.get_reference_length(qry_id)
                 qry_shift = 1 if is_rev else 0
 
                 if is_rev:
@@ -376,9 +417,16 @@ def variant_tables_snv_insdel(
                 final_snv.append(df_chrom_snv.lazy())
                 final_insdel.append(df_chrom_insdel.lazy())
 
-        # Build final lazy frames (chromosomes already in sorted order from chrom_list)
-        lf_snv = pl.concat(final_snv) if final_snv else _empty_snv.lazy()
-        lf_insdel = pl.concat(final_insdel) if final_insdel else _empty_insdel.lazy()
+        # Build final lazy frames (chromosomes already in sorted order from chrom_list) and number variants
+        lf_snv = schema.cast(
+            add_var_index(pl.concat(final_snv) if final_snv else _empty_snv.lazy(), f'{source}_snv'),
+            schema.VARIANT,
+        )
+
+        lf_insdel = schema.cast(
+            add_var_index(pl.concat(final_insdel) if final_insdel else _empty_insdel.lazy(), f'{source}_insdel'),
+            schema.VARIANT,
+        )
 
         # Sink or return — must happen inside the `with` block so temp files are still accessible
         if batch_size > 0:
@@ -494,7 +542,9 @@ def variant_tables_inv(
         )
     )
 
-    return schema.cast(df_inv, schema.VARIANT)
+    df_inv = sort_total(df_inv, 'chrom', 'pos', 'end', 'qry_id', 'qry_pos', 'qry_end')
+
+    return schema.cast(add_var_index(df_inv, 'intra_inv'), schema.VARIANT)
 
 
 def variant_flag_inv(

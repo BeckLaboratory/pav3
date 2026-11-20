@@ -6,6 +6,7 @@ An anchored interval spans between two anchors and covers segmentns of aligned a
 __all__ = [
     'AnchoredInterval',
     'RemapInsInterval',
+    'anchor_contains',
     'get_segment_table',
     'ref_gap_match_prop',
     'gap_sum_score',
@@ -563,9 +564,6 @@ class RemapInsInterval(AnchoredInterval):
 
     Inversions are called only from an inverted mapped record, not from k-mer density (the query bases of the
     insertion are in an insertion operation of the anchoring record and cannot be lifted to the reference).
-
-    :ivar ins_pos: Reference position where the left anchor ends (insertion site or deletion start).
-    :ivar ins_end: Reference position where the right anchor starts (insertion site or deletion end).
     """
 
     allow_kde_inv = False
@@ -601,28 +599,28 @@ class RemapInsInterval(AnchoredInterval):
 
         self.start_index = -1
         self.end_index = -1
-        self.ins_pos = ref_pos
-        self.ins_end = ref_end
 
-        df_seg = df_seg.sort('qry_pos')
+        df_seg = df_seg.sort('qry_pos').select(_SEG_COLS)
 
         if df_seg.height > 0 and (df_seg['qry_pos'].min() < qry_pos or df_seg['qry_end'].max() > qry_end):
             raise ValueError(f'Mapped records are outside the inserted bases ({qry_pos}-{qry_end})')
 
-        def seg_table(anchor: dict[str, Any]) -> pl.DataFrame:
+        def aligned_rows(anchor: dict[str, Any]) -> pl.DataFrame:
+            """Anchors split at the breakpoints and the mapped records between them, in query order."""
             head, tail = _split_anchor(anchor, ref_pos, ref_end, qry_pos, qry_end)
 
-            df = pl.concat([
-                pl.DataFrame([head], schema={col: df_seg.schema[col] for col in _SEG_COLS}),
-                df_seg.select(_SEG_COLS),
-                pl.DataFrame([tail], schema={col: df_seg.schema[col] for col in _SEG_COLS}),
+            return pl.concat([
+                pl.DataFrame([head], schema=df_seg.schema),
+                df_seg,
+                pl.DataFrame([tail], schema=df_seg.schema),
             ])
 
+        def seg_table(anchor: dict[str, Any]) -> pl.DataFrame:
+            df = aligned_rows(anchor)
             return get_segment_table(0, df.height - 1, df, caller_resources)
 
-        self._untrimmed = seg_table(anchor_none).filter('is_aligned').select(
-            'align_index', 'pos', 'end', 'qry_pos', 'qry_end'
-        )
+        # Segment tables copy the coordinates of aligned rows
+        self._untrimmed = aligned_rows(anchor_none).select('align_index', 'pos', 'end', 'qry_pos', 'qry_end')
 
         self._init_segments(seg_table(anchor_qry), seg_table(anchor_qryref), caller_resources)
 
@@ -641,6 +639,26 @@ _SEG_COLS = [
     'chrom', 'pos', 'end', 'qry_id', 'qry_pos', 'qry_end', 'filter', 'is_rev', 'align_index', 'qry_order', 'score'
 ]
 """Alignment table columns of segment table rows."""
+
+
+def anchor_contains(
+        row: dict[str, Any],
+        ref_pos: int,
+        ref_end: int,
+        qry_pos: int,
+        qry_end: int,
+) -> bool:
+    """Determine if breakpoints are inside an alignment record with aligned bases on both sides.
+
+    :param row: Alignment record.
+    :param ref_pos: Reference position of the left breakpoint.
+    :param ref_end: Reference position of the right breakpoint.
+    :param qry_pos: Query start of the inserted bases.
+    :param qry_end: Query end of the inserted bases.
+
+    :returns: True if the record can be split at the breakpoints into two anchors (:func:`_split_anchor`).
+    """
+    return row['pos'] < ref_pos and ref_end < row['end'] and row['qry_pos'] < qry_pos and qry_end < row['qry_end']
 
 
 def _split_anchor(
@@ -662,7 +680,7 @@ def _split_anchor(
 
     :raises ValueError: If a breakpoint is not inside the record.
     """
-    if not (row['pos'] < ref_pos and ref_end < row['end'] and row['qry_pos'] < qry_pos and qry_end < row['qry_end']):
+    if not anchor_contains(row, ref_pos, ref_end, qry_pos, qry_end):
         raise ValueError(
             f'Breakpoints (ref={ref_pos}-{ref_end}, qry={qry_pos}-{qry_end}) are not inside alignment record '
             f'{row["align_index"]} (ref={row["pos"]}-{row["end"]}, qry={row["qry_pos"]}-{row["qry_end"]})'
@@ -723,10 +741,7 @@ def get_segment_table(
     # Add head anchor
     segment_list.append(
         {
-            col: head_row[col] for col in [
-                'chrom', 'pos', 'end', 'qry_id', 'qry_pos', 'qry_end',
-                'filter', 'is_rev',  'align_index', 'qry_order', 'score'
-            ]
+            col: head_row[col] for col in _SEG_COLS
         } | {
             'is_anchor': True,
             'is_aligned': True,
@@ -791,10 +806,7 @@ def get_segment_table(
         if index_r != end_index:
             segment_list.append(
                 {
-                    col: row_r[col] for col in [
-                        'chrom', 'pos', 'end', 'qry_id', 'qry_pos', 'qry_end',
-                        'filter', 'is_rev',  'align_index', 'qry_order', 'score'
-                    ]
+                    col: row_r[col] for col in _SEG_COLS
                 } | {
                     'is_anchor': False,
                     'is_aligned': True,
@@ -813,10 +825,7 @@ def get_segment_table(
     # Add tail anchor
     segment_list.append(
         {
-            col: tail_row[col] for col in [
-                'chrom', 'pos', 'end', 'qry_id', 'qry_pos', 'qry_end',
-                'filter', 'is_rev',  'align_index', 'qry_order', 'score'
-            ]
+            col: tail_row[col] for col in _SEG_COLS
         } | {
             'is_anchor': True,
             'is_aligned': True,

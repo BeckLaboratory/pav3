@@ -4,22 +4,26 @@ import polars as pl
 
 from pav3 import schema
 from pav3.call.integrate import apply_inner_link, remap_inner_link
+from pav3.call.util import var_index_start
 from pav3.lgsv.remap import REMAP_ACTION_SCHEMA
+
+
+# Variant indexes of the intra-alignment calls (INS, INS, DEL, and the replaced INS)
+_INS_1, _INS_2, _DEL, _INS_3 = (var_index_start('intra_insdel') + i for i in range(4))
 
 
 def _remap() -> pl.LazyFrame:
     """Records mapped from three insertions (two records for the first)."""
     return pl.LazyFrame({
         'align_index': [100, 101, 102, 103],
-        'var_align_index': [1, 1, 2, 3],
-        'var_qry_pos': [1000, 1000, 5000, 9000],
-        'var_qry_end': [1500, 1500, 5300, 9400],
-    }, schema_overrides={'align_index': pl.Int32, 'var_align_index': pl.Int32})
+        'var_index': [_INS_1, _INS_1, _INS_2, _INS_3],
+    }, schema_overrides={'align_index': pl.Int32, 'var_index': pl.UInt32})
 
 
 def _insdel() -> pl.LazyFrame:
     """Intra-alignment calls. The third insertion was replaced by a large variant call and is not in the table."""
     return pl.LazyFrame({
+        'var_index': [_INS_1, _INS_2, _DEL],
         'id': ['chr1-10-INS-500', 'chr1-20-INS-300', 'chr1-30-DEL-10'],
         'vartype': ['INS', 'INS', 'DEL'],
         'qry_pos': [1000, 5000, 5300],
@@ -28,14 +32,15 @@ def _insdel() -> pl.LazyFrame:
         'filter': [[], ['DISCORD', 'TRIMREF'], []],
         'discord': [[], ['chr1-15-DEL-1000'], []],
     }, schema_overrides={
-        'align_source': pl.List(pl.Int32), 'filter': pl.List(pl.String), 'discord': pl.List(pl.String),
+        'var_index': pl.UInt32, 'align_source': pl.List(pl.Int32), 'filter': pl.List(pl.String),
+        'discord': pl.List(pl.String),
     })
 
 
 def _action() -> pl.LazyFrame:
     return pl.DataFrame([{
-        'var_align_index': 3, 'var_qry_pos': 9000, 'var_qry_end': 9400, 'vartype': 'INS', 'action': 'REPLACE',
-        'lg_vartype': 'CPX', 'var_index': 7, 'dup': None,
+        'var_index': _INS_3, 'vartype': 'INS', 'action': 'REPLACE', 'lg_vartype': 'CPX', 'lg_var_index': 7,
+        'dup': None,
     }], schema=REMAP_ACTION_SCHEMA).lazy()
 
 

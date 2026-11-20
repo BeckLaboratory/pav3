@@ -19,7 +19,7 @@ from .. import const
 
 from ..io import TempDirContainer
 
-from ..call.expr import sort_expr
+from ..call.expr import id_base_expr, id_version_expr, sort_expr
 
 logger = logging.getLogger(__name__)
 
@@ -113,14 +113,6 @@ def _integrate_sources(
 
     df_inner = pl.LazyFrame([], schema=df_inner_schema)
 
-    # Table connecting var_index to ids
-    df_var_index_id_schema = {
-        'var_index': pav3.schema.VARIANT['var_index'],
-        'id': pav3.schema.VARIANT['id'],
-    }
-
-    df_var_index_id = pl.LazyFrame([], schema=df_var_index_id_schema)
-
     # Read segment table
     df_segment = pl.scan_parquet(input['inter_segment'])
 
@@ -129,24 +121,28 @@ def _integrate_sources(
 
     # Variants derived from other calls (e.g. duplications derived from complex variants and insertions), kept apart
     # from `collect_list` so their IDs are versioned after the calls they are derived from (see the write below).
+    # They are numbered ("var_index") as they are written, continuing across variant types.
     derived_list = defaultdict(list)
+    n_derived = 0
 
-    # Variants called on remapped insertion records (inner variants of the insertions, see below)
-    has_inner = 'inner_insdel' in input
-
-    # Parameters controlling how variants are integrated and in what order
-    param_dict = {  # do_write, add_discord, filter_discord, filter_inner
-        'inter_cpx':    (True,          True,        False,          False),
-        'inter_insdel': (False,         True,        False,          False),
-        'inter_inv':    (False,         True,        False,          False),
-        'intra_inv':    (True,          True,        True,           True),
-        'intra_insdel': (not has_inner, False,       True,           True),
-        **({'inner_insdel': (True,      False,       False,          False)} if has_inner else {}),
-        'intra_snv':    (not has_inner, False,       True,           True),
-        **({'inner_snv': (True,         False,       False,          False)} if has_inner else {}),
+    # Parameters controlling how variants are integrated and in what order. Sources without an input are skipped
+    # (inner variants are absent when insertions are not remapped).
+    param_dict = {  # add_discord, filter_discord, filter_inner
+        'inter_cpx':    (True,        False,          False),
+        'inter_insdel': (True,        False,          False),
+        'inter_inv':    (True,        False,          False),
+        'intra_inv':    (True,        True,           True),
+        'intra_insdel': (False,       True,           True),
+        'inner_insdel': (False,       False,          False),
+        'intra_snv':    (False,       True,           True),
+        'inner_snv':    (False,       False,          False),
     }
 
-    # do_write: Write variant call table. Set to False for INS/DEL or INV variants until they are all collected
+    source_list = [source for source in param_dict.keys() if source in input]
+
+    # The last source of each variant type writes the variant call table
+    write_source = {source.rsplit('_', 1)[1]: source for source in source_list}
+
     # add_discord: Add variant regions to the DISCORD regions.
     # filter_discord: Apply DISCORD filter.
     # filter_inner: Apply INNER filter.
@@ -158,21 +154,20 @@ def _integrate_sources(
     # INNER filter and link to the insertion ("inner"), or to the large variant call replacing it, and take its
     # filters (`pav3.call.integrate.apply_inner_link`).
 
-    # Processed large variant calls ("var_index", "id", "filter") and intra-alignment INS/DEL calls, for inner links
+    # Processed large variant calls ("var_index", "id", "filter"; IDs for the segment tables and inner links), and
+    # records of remapped insertions linked to the call their inner variants belong to
     df_inter_call = []
-    df_intra_insdel = None
     df_inner_link = None
 
-    for sourcetype_vartype in param_dict.keys():
-        # if sourcetype_vartype == 'intra_snv':
-        #     raise RuntimeError(f'Stopping at {sourcetype_vartype}')
-
+    for sourcetype_vartype in source_list:
         if pav_params.debug:
             print(f'Processing {sourcetype_vartype}')
 
-        do_write, add_discord, filter_discord, filter_inner = param_dict[sourcetype_vartype]
+        add_discord, filter_discord, filter_inner = param_dict[sourcetype_vartype]
 
         sourcetype, vartype = sourcetype_vartype.rsplit('_', 1)
+
+        do_write = write_source[vartype] == sourcetype_vartype
 
         is_lg = sourcetype == 'inter'
         is_insdel, is_inv, is_snv, is_cpx = (vartype == val for val in ('insdel', 'inv', 'snv', 'cpx'))
@@ -227,25 +222,6 @@ def _integrate_sources(
 
         # Inner variants of remapped insertions
         if sourcetype == 'inner':
-            if df_inner_link is None:
-                df_inner_link = pav3.call.integrate.remap_inner_link(
-                    df_remap=pl.scan_parquet(input['ins_remapped']),
-                    df_insdel=df_intra_insdel,
-                    df_action=pl.scan_parquet(input['inter_remap']),
-                    df_call=pl.concat(df_inter_call, how='diagonal'),
-                ).collect()
-
-                # Every record belongs to an insertion, kept or replaced by a large variant call
-                n_unlinked = df_inner_link.select(pl.col('_inner_id').is_null().sum()).item()
-
-                if n_unlinked > 0:
-                    raise RuntimeError(
-                        f'{n_unlinked:,d} remapped insertion record(s) are not linked to an insertion or to the large '
-                        f'variant call replacing it'
-                    )
-
-                df_inner_link = df_inner_link.lazy()
-
             df = pav3.call.integrate.apply_inner_link(df, df_inner_link)
 
         # Version variant IDs prioritizing PASS over non-PASS.
@@ -265,17 +241,33 @@ def _integrate_sources(
         # this scan. This keeps large tables off the heap and replaces the previous in-memory `df.collect().lazy()`.
         df = _materialize(df, temp_file_container, sourcetype_vartype)
 
-        if sourcetype == 'inter':
-            df_inter_call.append(df.select('var_index', 'id', 'filter'))
-
-        if sourcetype_vartype == 'intra_insdel':
-            df_intra_insdel = df
-
         # Read CPX segment table
-        if sourcetype == 'inter':
+        if is_lg:
+            df_inter_call.append(df.select('var_index', 'id', 'filter'))
             df_segment_var = df_segment.join(df.select(['var_index', 'id']), on='var_index', how='left')
         else:
             df_segment_var = None
+
+        # Link remapped insertion records to the call their inner variants belong to: the insertion with its final
+        # ID and filters, or the large variant call replacing it (large variant calls are processed first)
+        if sourcetype_vartype == 'intra_insdel' and 'ins_remapped' in input:
+            df_inner_link = pav3.call.integrate.remap_inner_link(
+                df_remap=pl.scan_parquet(input['ins_remapped']),
+                df_insdel=df,
+                df_action=pl.scan_parquet(input['inter_remap']),
+                df_call=pl.concat(df_inter_call),
+            ).collect()
+
+            # Every record belongs to an insertion, kept or replaced by a large variant call
+            n_unlinked = df_inner_link.select(pl.col('_inner_id').is_null().sum()).item()
+
+            if n_unlinked > 0:
+                raise RuntimeError(
+                    f'{n_unlinked:,d} remapped insertion record(s) are not linked to an insertion or to the large '
+                    f'variant call replacing it'
+                )
+
+            df_inner_link = df_inner_link.lazy()
 
         # Get discord expr
         if add_discord and not pav_params.redundant_callset:
@@ -322,12 +314,6 @@ def _integrate_sources(
         # Write
         write_list = [update_discord_frame]
 
-        if sourcetype == 'inter':
-            write_list.append(df.select(['var_index', 'id']))
-            collect_index_var_index = len(write_list) - 1
-        else:
-            collect_index_var_index = None
-
         if df_segment_var is not None:
             write_list.append(
                 df_segment_var
@@ -361,11 +347,10 @@ def _integrate_sources(
             # Add derived variants. IDs of the calls in `df` are final, so derived variants are versioned after them
             # and never take an ID that another variant links to.
             if derived_list[vartype]:
+                df_derived, n_derived = pav3.call.integrate.number_derived(derived_list[vartype], n_derived)
+
                 df_derived = pav3.call.integrate.id_and_version(
-                    df=(
-                        pl.concat(derived_list[vartype], how='diagonal')
-                        .with_columns(pl.col('filter').list.unique().list.sort())
-                    ),
+                    df=df_derived,
                     is_snv=is_snv,
                     existing_ids=[df],
                 )
@@ -397,14 +382,6 @@ def _integrate_sources(
 
         df_discord = collect_all_list[0].lazy()
 
-        if collect_index_var_index is not None:
-            df_var_index_id = pl.concat(
-                [
-                    df_var_index_id.collect(),
-                    collect_all_list[collect_index_var_index],
-                ]
-            ).lazy()
-
         if collect_index_inner is not None:
             df_inner = pl.concat(
                 [
@@ -417,13 +394,13 @@ def _integrate_sources(
     if pav_params.debug:
         print('Writing dup')
 
-    df = pl.concat(derived_list['dup'], how='diagonal')
+    df, n_derived = pav3.call.integrate.number_derived(derived_list['dup'], n_derived)
 
     # Version IDs. Duplications are all derived variants, which take their ID from their coordinates, so duplications
     # of the same reference region share one (e.g. a region copied twice by one complex variant, or by a complex
     # variant and an insertion).
     df = pav3.call.integrate.id_and_version(
-        df=df.with_columns(pl.col('filter').list.unique().list.sort()),
+        df=df,
         is_snv=False,
     )
 
@@ -438,17 +415,25 @@ def _integrate_sources(
     if pav_params.debug:
         print('Writing segment & trace tables')
 
+    df_var_index_id = pl.concat(df_inter_call).select('var_index', 'id')
+
+    # Rows stay in the order written by "call_inter" (by "var_index")
     (
         df_segment
-        .join(df_var_index_id, on='var_index', how='left')
+        .join(df_var_index_id, on='var_index', how='left', maintain_order='left')
         .sink_parquet(output['inter_segment'])
     )
 
     (
         pl.scan_parquet(input['inter_ref_trace'])
-        .join(df_var_index_id, on='var_index', how='left')
+        .join(df_var_index_id, on='var_index', how='left', maintain_order='left')
         .sink_parquet(output['inter_ref_trace'])
     )
+
+    # Check variant indexes, IDs, and links across the call tables
+    pav3.call.integrate.check_call_tables({
+        vartype: pl.scan_parquet(output[vartype]) for vartype in ('insdel', 'inv', 'cpx', 'snv', 'dup')
+    })
 
 
 def _mg_src_sample_hap_expr() -> pl.Expr:
@@ -475,6 +460,28 @@ def _mg_src_sample_hap_expr() -> pl.Expr:
                 pl.element().struct.field('var_id').cast(pl.String).alias('var_id'),
             )
         ).alias('mg_src')
+    )
+
+
+def _merged_id_version_expr() -> pl.Expr:
+    """Version the IDs of merged variants.
+
+    Existing versions are stripped, and variants sharing a base ID are versioned in order of their filter count
+    (passing variants keep the unversioned ID), then of their lead source variant ("src_index" and "var_index" of the
+    lead "mg_src" entry, unique because each source variant is in one merged variant). Versions do not depend on table
+    order, which is not stable when merged tables are streamed.
+
+    :returns: An expression replacing the "id" column.
+    """
+    lead = pl.col('mg_src').list.get(pl.col('mg_src_lead'))
+
+    return id_version_expr(
+        id_base_expr(),
+        order_by=[
+            pl.col('filter').list.len().fill_null(0),
+            lead.struct.field('src_index'),
+            lead.struct.field('var_index'),
+        ],
     )
 
 
@@ -542,7 +549,8 @@ def merge_haplotypes(
     :param callsets: An iterable of callsets to merge. Each element is a two-element tuple with a
         LazyFrame (first element) and the name of the source  callset (second element). The source
         callset is typically "NAME_HAP" (assembly name and haplotype), but can be anything. A default
-        source name is set if missing.
+        source name is set if missing. An "_index" column in a table (unique) is the source variant's "var_index" in
+        "mg_src", otherwise the row index is.
     :param ref_path: Path to reference file. Must have a ".fai" index.
     :param out_path: Path to output file.
     :param merge_params: Parameters controlling this merge. If not set, parameters are retrieved from
@@ -574,6 +582,34 @@ def merge_haplotypes(
         raise FileNotFoundError(f'Reference Path to FAI index does not exist or is not a regular file: {ref_fai_path}')
 
     callsets = tuple(callsets)
+
+    # Source variant indexes ("_index", "var_index" in "mg_src") must identify variants: agglovar joins merged variants
+    # back to their lead variant on it, so a null index drops the merged variant and a repeated one duplicates it (e.g.
+    # haplotype call tables written before every variant had a "var_index").
+    for callset_index, callset in enumerate(callsets):
+        df_callset = callset[0] if isinstance(callset, tuple) else callset
+
+        if not isinstance(df_callset, (pl.DataFrame, pl.LazyFrame)) or (
+                '_index' not in df_callset.lazy().collect_schema().names()
+        ):
+            continue
+
+        n_null, n_dup = (
+            df_callset.lazy()
+            .select(
+                pl.col('_index').null_count().alias('n_null'),
+                pl.col('_index').drop_nulls().is_duplicated().sum().alias('n_dup'),
+            )
+            .collect()
+            .row(0)
+        )
+
+        if n_null > 0 or n_dup > 0:
+            callset_name = callset[1] if isinstance(callset, tuple) and len(callset) > 1 else callset_index
+            raise ValueError(
+                f'Callset "{callset_name}" has {n_null:,d} null and {n_dup:,d} repeated variant indexes ("_index"); '
+                f're-run variant call integration to number all variants ("var_index")'
+            )
 
     if merge_name is not None and (merge_name := str(merge_name).strip()):
         log_prefix = f'{merge_name}: '
@@ -662,6 +698,8 @@ def merge_haplotypes(
                         callsets,
                         retain_index=True,
                         pre_filter=pre_filter,
+                        sort=False,  # Sorted below
+                        add_id=False,  # Lead IDs are versioned after all merge passes (`_merged_id_version_expr`)
                     )
                     .with_columns(_mg_src_sample_hap_expr())
                     .sort(merge_sort_expr)
@@ -678,16 +716,20 @@ def merge_haplotypes(
             # Version IDs across all passes for this chromosome, not within each one.
             #
             # Passing and non-passing variants are merged separately, so a base ID present in both would take the
-            # unversioned ID in each pass and collide. Versioning after the concatenation ranks them together, and
-            # "id_version_expr" ranks on the filter count, so passing variants keep the unversioned ID. IDs carry
-            # the chromosome and variant type, so they cannot collide across chromosomes or merge passes.
+            # unversioned ID in each pass and collide. Versioning after the concatenation ranks them together (see
+            # `_merged_id_version_expr`), so passing variants keep the unversioned ID. IDs carry the chromosome and
+            # variant type, so they cannot collide across chromosomes or merge passes.
+            #
+            # "var_index" of the lead variant is dropped: it is not unique in the merged callset, and "mg_src" has the
+            # "var_index" of every source variant.
             (
                 pl.concat([
                     pl.scan_parquet(filename)
                     for filename in df_chrom_list
                 ])
-                .sort('chrom', 'pos', 'end', 'id')
-                .with_columns(agglovar.util.var.id_version_expr())
+                .with_columns(_merged_id_version_expr())
+                .sort('chrom', 'pos', 'end', 'id')  # Versioned IDs are unique, so the order is deterministic
+                .drop('var_index', strict=False)
                 .sink_parquet(chrom_next_filename)
             )
 

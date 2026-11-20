@@ -21,6 +21,7 @@ from pav3.aligner.mmi import build_mmi
 from pav3.aligner.seed import AlignSeed
 from pav3.call.intra import variant_tables_snv_insdel
 from pav3.call.td import annotate_td, apply_td
+from pav3.call.util import var_index_source_expr
 from pav3.kde import KdeTruncNorm
 from pav3.lgsv import remap as lg_remap
 from pav3.lgsv.interval import RemapInsInterval
@@ -153,13 +154,12 @@ class _Data:
             pav_params=pav_params,
         )
 
-    def ins_key(self, qry_id: str) -> tuple[int, int, int]:
-        """Get the insertion key of a contig's insertion."""
+    def ins_index(self, qry_id: str) -> int:
+        """Get the variant index of a contig's insertion."""
         return (
             self.df_insdel
             .filter(pl.col('qry_id') == qry_id, pl.col('vartype') == 'INS')
-            .select(pl.col('align_source').list.first(), 'qry_pos', 'qry_end')
-            .row(0)
+            ['var_index'][0]
         )
 
 
@@ -173,9 +173,9 @@ def remap_calls(data) -> dict[str, lg_remap.RemapInsCall]:
     """Calls over remapped insertions by contig."""
     call_list = lg_remap.call_remapped_ins(data.caller_resources, data.df_insdel, data.df_remap, data.df_td)
 
-    index_qry = dict(zip(data.df_none['align_index'], data.df_none['qry_id']))
+    index_qry = dict(zip(data.df_insdel['var_index'], data.df_insdel['qry_id']))
 
-    return {index_qry[call.ins_key[0]]: call for call in call_list}
+    return {index_qry[call.ins_index]: call for call in call_list}
 
 
 def test_setup(data):
@@ -196,9 +196,36 @@ def test_setup(data):
     }
 
 
+def test_var_index(data):
+    """Variants are numbered in their source's range, in the same order each time they are called.
+
+    Remapped insertion records link to their insertion by its index.
+    """
+    df_snv, df_insdel = variant_tables_snv_insdel(data.df_none, data.ref_fa, data.qry_fa, pav_params=PavParams())
+
+    assert df_insdel.equals(data.df_insdel)
+    assert df_insdel['var_index'].is_unique().all()
+    assert set(df_insdel.select(var_index_source_expr())['var_index_source']) == {'intra_insdel'}
+    assert set(df_snv.select(var_index_source_expr())['var_index_source']) <= {'intra_snv'}
+
+    _, df_inner = variant_tables_snv_insdel(
+        data.df_remap, data.ref_fa, data.qry_fa, pav_params=PavParams(), source='inner'
+    )
+    assert set(df_inner.select(var_index_source_expr())['var_index_source']) <= {'inner_insdel'}
+
+    df_link = data.df_remap.select('var_index', 'var_id', 'var_qry_pos', 'var_qry_end').unique()
+    assert df_link.join(
+        df_insdel.select('var_index', pl.col('id').alias('var_id'), pl.col('qry_pos').alias('var_qry_pos'),
+                         pl.col('qry_end').alias('var_qry_end')),
+        on=['var_index', 'var_id', 'var_qry_pos', 'var_qry_end'], how='anti'
+    ).height == 0
+
+
 def test_selection(remap_calls):
-    """Tandem duplications (with or without an adjacent deletion) and insertions with only local copies are not
-    called."""
+    """Insertions that are tandem duplications or have only local copies are not called.
+
+    Tandem duplications are not called with or without an adjacent deletion.
+    """
     assert sorted(remap_calls) == ['q1', 'q10', 'q2', 'q3', 'q4', 'q7', 'q9']
 
 
@@ -225,8 +252,8 @@ def test_inter_exclusions(data):
         data.caller_resources, data.df_insdel, data.df_remap, data.df_td, inter_variants=inter_variants
     )
 
-    index_qry = {align_index: qry_id for qry_id, align_index in index.items()}
-    assert sorted(index_qry[call.ins_key[0]] for call in call_list) == ['q10', 'q2', 'q3', 'q7', 'q9']
+    index_qry = dict(zip(data.df_insdel['var_index'], data.df_insdel['qry_id']))
+    assert sorted(index_qry[call.ins_index] for call in call_list) == ['q10', 'q2', 'q3', 'q7', 'q9']
 
 
 def test_inversion_with_inserted_flanks(remap_calls):
@@ -239,8 +266,10 @@ def test_inversion_with_inserted_flanks(remap_calls):
 
 
 def test_inversion_narrower_than_deletion(remap_calls):
-    """An inverted copy narrower than the deletion is not an inversion (the k-mer density path cannot lift the
-    insertion's query bases to the reference)."""
+    """An inverted copy narrower than the deletion is not an inversion.
+
+    The k-mer density path cannot lift the insertion's query bases to the reference.
+    """
     call = remap_calls['q10']
 
     assert call.action == lg_remap.REMAP_ACTION_REPLACE
@@ -260,8 +289,8 @@ def test_mostly_unaligned(data, remap_calls):
         data.caller_resources, data.df_insdel, data.df_remap, data.df_td, min_aligned_prop=0.0
     )
 
-    index_qry = dict(zip(data.df_none['align_index'], data.df_none['qry_id']))
-    call = {index_qry[call.ins_key[0]]: call for call in call_list}['q7']
+    index_qry = dict(zip(data.df_insdel['var_index'], data.df_insdel['qry_id']))
+    call = {index_qry[call.ins_index]: call for call in call_list}['q7']
 
     assert not call.variant.is_patch
     assert call.action == lg_remap.REMAP_ACTION_REPLACE
@@ -279,7 +308,7 @@ def test_dispersed_duplication(remap_calls, qry_id, dup):
     assert call.action == lg_remap.REMAP_ACTION_DUP
     assert call.variant.vartype == 'INS'
     assert call.dup == [{'chrom': dup[0], 'pos': dup[1], 'end': dup[2], 'is_rev': False, 'is_tandem': False}]
-    assert call.del_keys == []
+    assert call.del_index == []
 
 
 def test_complex_insertion(data, remap_calls):
@@ -298,7 +327,7 @@ def test_complex_insertion(data, remap_calls):
 
     # Anchors are the record split at the site, with the record's score
     interval = call.variant.interval
-    anchor_index = call.ins_key[0]
+    anchor_index = data.df_insdel.filter(pl.col('var_index') == call.ins_index)['align_source'][0][0]
     record = data.df_qry.filter(pl.col('align_index') == anchor_index).row(0, named=True)
 
     assert interval.df_segment.filter('is_anchor').select('align_index', 'pos', 'end', 'score').rows() == [
@@ -313,7 +342,7 @@ def test_inversion_pair(remap_calls):
     assert call.action == lg_remap.REMAP_ACTION_REPLACE
     assert call.variant.vartype == 'INV'
     assert (call.variant.chrom, call.variant.pos, call.variant.end) == ('chr1', 60_000, 61_000)
-    assert len(call.del_keys) == 1
+    assert len(call.del_index) == 1
 
 
 def test_interval_reverse(data, remap_calls):

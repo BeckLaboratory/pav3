@@ -29,50 +29,38 @@ global temp
 # Definitions
 #
 
-def call_ins_remap_files(
-        wildcards: dict[str, str]
-) -> dict[str, str]:
+_INS_REMAP_FILES = {
+    'intra_insdel': 'temp/{asm_name}/call_hap/intra_insdel_{hap}.parquet',
+    'ins_remapped': 'results/{asm_name}/align/{hap}/ins_remapped.parquet',
+    'ins_td': 'temp/{asm_name}/call_hap/intra_ins_td_{hap}.parquet',
+    'inner_insdel': 'temp/{asm_name}/call_hap/inner_insdel_{hap}.parquet',
+    'inner_snv': 'temp/{asm_name}/call_hap/inner_snv_{hap}.parquet',
+}
+"""Tables of remapped insertions by input name."""
+
+
+def ins_remap_files(
+        *keys: str
+):
     """
-    Get the tables of remapped insertions integrated with the calls if insertions are remapped: tandem duplication
-    annotations, the remapped records, and variants called on the remapped records (inner variants).
+    Get an input function for tables of remapped insertions, which are inputs only if insertions are remapped
+    ("ins_remap").
 
     Args:
-        wildcards: Rule wildcards.
+        keys: Input names (keys of `_INS_REMAP_FILES`).
 
     Returns:
-        A dict of input files (empty if "ins_remap" is disabled).
+        An input function returning a dict of input files (empty if "ins_remap" is disabled).
     """
-    if not pav3.params.PavParams(wildcards['asm_name'], PAV_CONFIG, ASM_TABLE).ins_remap:
-        return {}
+    def input_files(wildcards: dict[str, str]) -> dict[str, str]:
+        if not pav3.params.PavParams(wildcards['asm_name'], PAV_CONFIG, ASM_TABLE).ins_remap:
+            return {}
 
-    return {
-        'ins_td': f'temp/{wildcards["asm_name"]}/call_hap/intra_ins_td_{wildcards["hap"]}.parquet',
-        'ins_remapped': f'results/{wildcards["asm_name"]}/align/{wildcards["hap"]}/ins_remapped.parquet',
-        'inner_insdel': f'temp/{wildcards["asm_name"]}/call_hap/inner_insdel_{wildcards["hap"]}.parquet',
-        'inner_snv': f'temp/{wildcards["asm_name"]}/call_hap/inner_snv_{wildcards["hap"]}.parquet',
-    }
+        return {
+            key: _INS_REMAP_FILES[key].format(asm_name=wildcards['asm_name'], hap=wildcards['hap']) for key in keys
+        }
 
-
-def call_inter_remap_files(
-        wildcards: dict[str, str]
-) -> dict[str, str]:
-    """
-    Get remapped insertions for large variant calls over them if insertions are remapped.
-
-    Args:
-        wildcards: Rule wildcards.
-
-    Returns:
-        A dict of input files (empty if "ins_remap" is disabled).
-    """
-    if not pav3.params.PavParams(wildcards['asm_name'], PAV_CONFIG, ASM_TABLE).ins_remap:
-        return {}
-
-    return {
-        'intra_insdel': f'temp/{wildcards["asm_name"]}/call_hap/intra_insdel_{wildcards["hap"]}.parquet',
-        'ins_remapped': f'results/{wildcards["asm_name"]}/align/{wildcards["hap"]}/ins_remapped.parquet',
-        'ins_td': f'temp/{wildcards["asm_name"]}/call_hap/intra_ins_td_{wildcards["hap"]}.parquet',
-    }
+    return input_files
 
 
 #
@@ -396,10 +384,11 @@ rule call_merge_haps:
             callsets = tuple(
                 (
                     (
+                        # Merged variants link to their sources by "var_index" ("var_index" in "mg_src")
                         pl.scan_parquet(
                             f'results/{wildcards.asm_name}/call_hap/call_{wildcards.vartype}_{hap}.parquet'
                         )
-                        .with_row_index('_index')
+                        .with_columns(pl.col('var_index').alias('_index'))
                     ),
                     f'{wildcards.asm_name}-{hap}',
                     {
@@ -435,11 +424,12 @@ rule call_tables_hap:
 # Integrate variant sources
 rule call_integrate_sources:
     input:
-        unpack(call_ins_remap_files),
+        # Tandem duplication annotations, remapped records, and variants called on them (inner variants)
+        unpack(ins_remap_files('ins_td', 'ins_remapped', 'inner_insdel', 'inner_snv')),
         inter_insdel='temp/{asm_name}/call_hap/inter_insdel_{hap}.parquet',
         inter_inv='temp/{asm_name}/call_hap/inter_inv_{hap}.parquet',
         inter_cpx='temp/{asm_name}/call_hap/inter_cpx_{hap}.parquet',
-        inter_remap='temp/{asm_name}/call_hap/inter_remap_ins_{hap}.parquet',
+        inter_remap='results/{asm_name}/call_hap/inter/inter_remap_ins_{hap}.parquet',
         intra_inv='temp/{asm_name}/call_hap/intra_inv_{hap}.parquet',
         intra_snv='temp/{asm_name}/call_hap/intra_snv_{hap}.parquet',
         intra_insdel='temp/{asm_name}/call_hap/intra_insdel_{hap}.parquet',
@@ -552,7 +542,8 @@ rule call_ins_remap:
 # Call alignment-truncating SVs.
 rule call_inter:
     input:
-        unpack(call_inter_remap_files),
+        # Large variant calls over remapped insertions
+        unpack(ins_remap_files('intra_insdel', 'ins_remapped', 'ins_td')),
         align_none='results/{asm_name}/align/{hap}/align_trim-none.parquet',
         align_qry='results/{asm_name}/align/{hap}/align_trim-qry.parquet',
         align_qryref='results/{asm_name}/align/{hap}/align_trim-qryref.parquet',
@@ -564,7 +555,7 @@ rule call_inter:
         pq_cpx=temp('temp/{asm_name}/call_hap/inter_cpx_{hap}.parquet'),
         pq_segment=temp('temp/{asm_name}/call_hap/inter_segment_{hap}.parquet'),
         pq_ref_trace=temp('temp/{asm_name}/call_hap/inter_reftrace_cpx_{hap}.parquet'),
-        pq_remap=temp('temp/{asm_name}/call_hap/inter_remap_ins_{hap}.parquet'),
+        pq_remap='results/{asm_name}/call_hap/inter/inter_remap_ins_{hap}.parquet',
         dot_tar='results/{asm_name}/call_hap/inter/inter_graph_{asm_name}_{hap}.tar',
     log:
         log='log/call/{asm_name}/call_hap/inter_call_{hap}.log'
@@ -696,10 +687,19 @@ rule call_inter:
                     'CPX': df_list_cpx
                 }
 
-                var_index = 0
+                # Large variant calls are numbered in the "inter" range of "var_index" (pav3.const.VAR_INDEX_SOURCE)
+                var_index = pav3.call.util.var_index_start('inter')
 
-                # Sort by chrom and qry_id before resolving (calling row()), faster to retrieve sequences and homology
-                lgsv_list.sort(key=lambda var: (var.interval.region_ref.chrom, var.interval.region_ref.pos))
+                # Sort by reference position before resolving (calling row()), faster to retrieve sequences and
+                # homology. Variants are numbered in this order ("var_index"), so ties are broken by the rest of the
+                # interval and the variant; variants still tied (e.g. the same call over redundant records) keep
+                # their order in "lgsv_list", which is deterministic.
+                lgsv_list.sort(key=lambda var: (
+                    var.interval.region_ref.chrom, var.interval.region_ref.pos, var.interval.region_ref.end,
+                    var.interval.region_qry.chrom, var.interval.region_qry.pos, var.interval.region_qry.end,
+                    var.vartype, var.varlen,
+                    (var.region_ref.pos, var.region_ref.end) if var.region_ref is not None else (-1, -1),
+                ))
 
                 for var in lgsv_list:
 
@@ -907,6 +907,7 @@ rule call_inner_snv_insdel:
                 ref_fa_filename=str(ref_fa_filename),
                 qry_fa_filename=str(qry_fa_filename),
                 pav_params=pav_params,
+                source='inner',
             )
 
             df_snv.write_parquet(output.pq_snv)

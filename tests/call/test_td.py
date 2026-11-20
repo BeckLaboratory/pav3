@@ -22,15 +22,18 @@ def _insdel(rows: list[dict]) -> pl.DataFrame:
     return pl.DataFrame(
         [
             {
+                'var_index': row.get('var_index', 1000 + i),  # Deletions and other rows without an index
                 'chrom': row.get('chrom', 'chr1'), 'pos': row['pos'], 'end': row.get('end', row['pos'] + 1),
                 'id': row['id'], 'vartype': row.get('vartype', 'INS'), 'varlen': row['varlen'],
                 'filter': [], 'qry_id': 'q1', 'qry_pos': row['qry_pos'], 'qry_end': row['qry_end'],
                 'qry_rev': row.get('qry_rev', False), 'align_source': [row.get('align_index', 1)],
                 'seq': row.get('seq'),
             }
-            for row in rows
+            for i, row in enumerate(rows)
         ],
-        schema_overrides={'filter': pl.List(pl.String), 'align_source': pl.List(pl.Int32), 'seq': pl.String},
+        schema_overrides={
+            'var_index': pl.UInt32, 'filter': pl.List(pl.String), 'align_source': pl.List(pl.Int32), 'seq': pl.String,
+        },
     )
 
 
@@ -38,10 +41,10 @@ def _ins(
         var_id: str = 'ins', varlen: int = 200, qry_rev: bool = False, align_index: int = 1, pos: int = SITE,
         seq: str | None = None,
 ) -> dict:
-    """Insertion at `pos` with query bases [QRY_POS, QRY_POS + varlen)."""
+    """Insertion at `pos` with query bases [QRY_POS, QRY_POS + varlen) (variant index `align_index`)."""
     return {
-        'id': var_id, 'pos': pos, 'varlen': varlen, 'qry_pos': QRY_POS, 'qry_end': QRY_POS + varlen,
-        'qry_rev': qry_rev, 'align_index': align_index, 'seq': seq,
+        'var_index': align_index, 'id': var_id, 'pos': pos, 'varlen': varlen, 'qry_pos': QRY_POS,
+        'qry_end': QRY_POS + varlen, 'qry_rev': qry_rev, 'align_index': align_index, 'seq': seq,
     }
 
 
@@ -55,7 +58,7 @@ def _rec(
     return {
         'chrom': chrom, 'pos': pos, 'end': end, 'is_rev': is_rev, 'filter': ['MAPQ'] if is_filtered else [],
         'qry_pos': ins['qry_pos'] + qry_pos, 'qry_end': ins['qry_pos'] + qry_end,
-        'var_id': ins['id'], 'var_align_index': ins['align_index'],
+        'var_index': ins['var_index'], 'var_id': ins['id'], 'var_align_index': ins['align_index'],
         'var_qry_pos': ins['qry_pos'], 'var_qry_end': ins['qry_end'],
     }
 
@@ -459,7 +462,8 @@ def test_no_records():
     df = td.annotate_td(_insdel([_ins()]), pl.DataFrame([], schema={
         'chrom': pl.String, 'pos': pl.Int64, 'end': pl.Int64, 'is_rev': pl.Boolean, 'filter': pl.List(pl.String),
         'qry_pos': pl.Int64,
-        'qry_end': pl.Int64, 'var_id': pl.String, 'var_align_index': pl.Int32, 'var_qry_pos': pl.Int64,
+        'qry_end': pl.Int64, 'var_index': pl.UInt32, 'var_id': pl.String, 'var_align_index': pl.Int32,
+        'var_qry_pos': pl.Int64,
         'var_qry_end': pl.Int64,
     }))
 
