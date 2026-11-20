@@ -25,6 +25,9 @@ __all__ = [
     'DEFAULT_TD_SITE_MAX',
     'DEFAULT_TD_MAX_GAP_LEN',
     'DEFAULT_TD_ABUT_BAND',
+    'DEFAULT_LG_REMAP_LOCAL_MIN',
+    'DEFAULT_LG_CPX_MIN_ALIGNED_PROP',
+    'DEFAULT_LG_INV_QRY_FLANK',
     'ALIGNMENT_SOURCE_ALIGNER',
     'ALIGNMENT_SOURCE_MERGE',
     'ALIGNMENT_SOURCE_UNALIGNED',
@@ -161,6 +164,24 @@ DEFAULT_TD_ABUT_BAND: int = 200
 """Tandem duplications of remapped insertions: band width (beyond the length difference of the sequences) of the
 alignments comparing an inserted sequence with the reference copies next to its insertion site (default of
 `abut_band` in :func:`pav3.call.td.annotate_td`)."""
+
+DEFAULT_LG_CPX_MIN_ALIGNED_PROP: float = 0.8
+"""Default of parameter "lg_cpx_min_aligned_prop": proportion of a variant's inserted bases that must be aligned to the
+reference. Large variant calls over remapped insertions are used only if the mapped copies cover this proportion of the
+inserted bases (:func:`pav3.lgsv.remap.call_remapped_ins`)."""
+
+DEFAULT_LG_INV_QRY_FLANK: int = 50
+"""Inversions called by alignment from an inverted record inside the query gap between the anchors (it does not reach
+into the anchors on the query, e.g. a mapped unaligned segment or a remapped insertion): the most unaligned query bases
+allowed on each side of the inverted record. More unaligned sequence is not part of a balanced inversion. Not a PAV
+parameter."""
+
+DEFAULT_LG_REMAP_LOCAL_MIN: int = 1000
+"""Large variant calls from remapped insertions: a mapped copy of the inserted sequence on the insertion's reference
+sequence and within max(insertion length, this distance) of the insertion site is local, a likely copy of a tandem
+repeat unit rather than a dispersed duplication. An insertion without an adjacent deletion is called by lgsv only if it
+has a copy that is not local (default of `local_min` in :func:`pav3.lgsv.remap.call_remapped_ins`). Not a PAV
+parameter."""
 
 #
 # Alignment record sources ("alignment_source" column of alignment tables)
@@ -322,7 +343,8 @@ FILTER_REASON: dict[str, str] = {
     'ALIGN': 'Variant inside an alignment record that had a filtered flag (matches 0x700 in alignment flags)',
     'MAPQ': 'Variant inside an alignment record that did not meet the minimum MAPQ threshold (parameter min_mapq)',
     'DISCORD': 'Discordant with another variant (i.e. small variants inside a deletion)',
-    'INNER': 'Part of a larger variant call (i.e. SNVs and indels inside a duplication or complex event)',
+    'INNER': 'Part of a larger variant call (i.e. SNVs and indels inside a duplication or complex event, or in the '
+             'inserted copy of a reference region)',
     'DERIVED': 'A noncanonical variant form derived from another (i.e. DUP derived from an INS variant or DELs and '
                'DUPs from complex events)',
     'VARLEN': 'Variant size out of set bounds (sizes set in the PAV config file)',

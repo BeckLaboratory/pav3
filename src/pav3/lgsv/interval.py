@@ -5,13 +5,14 @@ An anchored interval spans between two anchors and covers segmentns of aligned a
 
 __all__ = [
     'AnchoredInterval',
+    'RemapInsInterval',
     'get_segment_table',
     'ref_gap_match_prop',
     'gap_sum_score',
     'unaligned_switch_sum_score',
 ]
 
-from typing import Optional
+from typing import Any, Optional
 
 import Bio.Seq
 import polars as pl
@@ -126,6 +127,9 @@ class AnchoredInterval:
     ref_match_prop: Optional[float]
     qry_matches_ref_gap: bool
 
+    allow_kde_inv: bool = True
+    """Inversions may be called from k-mer density (query coordinates are lifted to the reference)."""
+
     def __init__(
             self,
             start_index: int,
@@ -146,15 +150,9 @@ class AnchoredInterval:
 
         self.start_index = start_index
         self.end_index = end_index
-        self.caller_resources = caller_resources
 
         head_row = df_align.row(start_index, named=True)
         tail_row = df_align.row(end_index, named=True)
-
-        chrom = head_row['chrom']
-        qry_id = head_row['qry_id']
-
-        self.is_rev = head_row['is_rev']
 
         if (
                 head_row['is_rev'] != tail_row['is_rev'] or
@@ -168,7 +166,55 @@ class AnchoredInterval:
             )
 
         # Get segment table
-        self.df_segment = get_segment_table(start_index, end_index, df_align, caller_resources)
+        df_segment = get_segment_table(start_index, end_index, df_align, caller_resources)
+
+        # Get segment table between the anchors in the query-reference-trimmed alignments
+        qry_ref_index_list = (
+            df_align_qryref
+            .with_row_index('_index')
+            .filter(
+                pl.col('align_index').is_in(
+                    df_segment
+                    .filter('is_anchor')
+                    .select('align_index')
+                    .to_series()
+                    .to_list()
+                )
+            )
+            .select('_index')
+            .to_series()
+            .sort()
+            .to_list()
+        )
+
+        assert len(qry_ref_index_list) == 2, f'Expected 2 elements in qry_ref_index_list: n={qry_ref_index_list}'
+
+        df_segment_qryref = get_segment_table(
+            qry_ref_index_list[0], qry_ref_index_list[1], df_align_qryref, caller_resources
+        )
+
+        self._init_segments(df_segment, df_segment_qryref, caller_resources)
+
+    def _init_segments(
+            self,
+            df_segment: pl.DataFrame,
+            df_segment_qryref: pl.DataFrame,
+            caller_resources: CallerResources,
+    ) -> None:
+        """Set the interval's regions, lengths, and segment summaries from its segment tables.
+
+        :param df_segment: Segment table between the anchors (query-trimmed alignments), see `get_segment_table`.
+        :param df_segment_qryref: Segment table between the same anchors in query-reference-trimmed alignments.
+        :param caller_resources: Caller resources.
+        """
+        self.caller_resources = caller_resources
+        self.df_segment = df_segment
+        self.df_segment_qryref = df_segment_qryref
+
+        chrom = self.df_segment[0, 'chrom']
+        qry_id = self.df_segment[0, 'qry_id']
+
+        self.is_rev = self.df_segment[0, 'is_rev']
 
         # Get reference region (qry trimmed)
         qry_pos = self.df_segment[0, 'qry_end']
@@ -209,30 +255,6 @@ class AnchoredInterval:
         self.len_qry = len(self.region_qry)
 
         # Get query region (ref trimmed)
-        qry_ref_index_list = (
-            df_align_qryref
-            .with_row_index('_index')
-            .filter(
-                pl.col('align_index').is_in(
-                    self.df_segment
-                    .filter('is_anchor')
-                    .select('align_index')
-                    .to_series()
-                    .to_list()
-                )
-            )
-            .select('_index')
-            .to_series()
-            .sort()
-            .to_list()
-        )
-
-        assert len(qry_ref_index_list) == 2, f'Expected 2 elements in qry_ref_index_list: n={qry_ref_index_list}'
-
-        self.df_segment_qryref = get_segment_table(
-            qry_ref_index_list[0], qry_ref_index_list[1], df_align_qryref, caller_resources
-        )
-
         if self.is_rev:
             ref_pos_qryref = self.df_segment_qryref[-1, 'end']
             pos_align_index_qryref = self.df_segment_qryref[-1, 'align_index']
@@ -495,15 +517,170 @@ class AnchoredInterval:
             .item()
         )
 
+    def untrimmed_aligned(self) -> pl.DataFrame:
+        """Get the untrimmed coordinates of the aligned segments, anchors included.
+
+        :returns: A table with columns "align_index", "pos", "end", "qry_pos", and "qry_end" with one row per aligned
+            segment in segment order (query order).
+        """
+        return (
+            self.caller_resources.df_align_none
+            .select(['align_index', 'pos', 'end', 'qry_pos', 'qry_end'])
+            .join(
+                self.df_segment.filter('is_aligned').lazy().select(['align_index']),
+                on='align_index',
+                how='inner',
+                maintain_order='right'
+            )
+            .collect()
+        )
+
     def __repr__(self) -> str:
         """Return a string representation of the object."""
         return (
-            f'AnchoredInterval('
+            f'{type(self).__name__}('
             f'start_index={self.start_index}, '
             f'end_index={self.end_index}, '
             f'ref={self.region_ref}, query={self.region_qry}, '
             f'seg_n={self.seg_n}, is_rev={self.is_rev})'
         )
+
+
+class RemapInsInterval(AnchoredInterval):
+    """Interval over an intra-alignment insertion whose inserted sequence was mapped to the reference.
+
+    One alignment record anchors both sides: it is split at the insertion site into a left and a right anchor, and the
+    records mapped from the inserted sequence (:func:`pav3.align.remap.map_insertions`) are the segments between them.
+    Inserted bases not covered by a mapped record are unaligned segments. Deletions adjacent to the insertion on the
+    same record are the reference gap between the anchors (an INS/DEL pair), so the interval is the same as an interval
+    between two alignment records broken over the insertion and deletion. Both anchors have the record's alignment
+    score.
+
+    The anchoring record must contain the inserted and deleted bases in its query-trimmed and query-reference-trimmed
+    versions (an insertion trimmed from its record is called on another record).
+
+    "start_index" and "end_index" are -1 (the interval is not part of a chain of alignment records).
+
+    Inversions are called only from an inverted mapped record, not from k-mer density (the query bases of the
+    insertion are in an insertion operation of the anchoring record and cannot be lifted to the reference).
+
+    :ivar ins_pos: Reference position where the left anchor ends (insertion site or deletion start).
+    :ivar ins_end: Reference position where the right anchor starts (insertion site or deletion end).
+    """
+
+    allow_kde_inv = False
+
+    def __init__(
+            self,
+            ref_pos: int,
+            ref_end: int,
+            qry_pos: int,
+            qry_end: int,
+            anchor_qry: dict[str, Any],
+            anchor_qryref: dict[str, Any],
+            anchor_none: dict[str, Any],
+            df_seg: pl.DataFrame,
+            caller_resources: CallerResources,
+    ) -> None:
+        """Initialize interval.
+
+        :param ref_pos: Reference position of the left breakpoint (insertion site, or start of an adjacent deletion).
+        :param ref_end: Reference position of the right breakpoint (insertion site, or end of an adjacent deletion).
+        :param qry_pos: Query start of the inserted bases (forward query coordinates).
+        :param qry_end: Query end of the inserted bases.
+        :param anchor_qry: The anchoring record (query-trimmed alignment table row).
+        :param anchor_qryref: The anchoring record (query-reference-trimmed alignment table row).
+        :param anchor_none: The anchoring record (untrimmed alignment table row).
+        :param df_seg: Records mapped from the inserted sequence, inside [`qry_pos`, `qry_end`) and not overlapping on
+            the query (alignment table columns).
+
+        :raises ValueError: If the breakpoints are not inside the anchoring record.
+        """
+        if ref_end < ref_pos or qry_end < qry_pos:
+            raise ValueError(f'Breakpoints out of order: ref={ref_pos}-{ref_end}, qry={qry_pos}-{qry_end}')
+
+        self.start_index = -1
+        self.end_index = -1
+        self.ins_pos = ref_pos
+        self.ins_end = ref_end
+
+        df_seg = df_seg.sort('qry_pos')
+
+        if df_seg.height > 0 and (df_seg['qry_pos'].min() < qry_pos or df_seg['qry_end'].max() > qry_end):
+            raise ValueError(f'Mapped records are outside the inserted bases ({qry_pos}-{qry_end})')
+
+        def seg_table(anchor: dict[str, Any]) -> pl.DataFrame:
+            head, tail = _split_anchor(anchor, ref_pos, ref_end, qry_pos, qry_end)
+
+            df = pl.concat([
+                pl.DataFrame([head], schema={col: df_seg.schema[col] for col in _SEG_COLS}),
+                df_seg.select(_SEG_COLS),
+                pl.DataFrame([tail], schema={col: df_seg.schema[col] for col in _SEG_COLS}),
+            ])
+
+            return get_segment_table(0, df.height - 1, df, caller_resources)
+
+        self._untrimmed = seg_table(anchor_none).filter('is_aligned').select(
+            'align_index', 'pos', 'end', 'qry_pos', 'qry_end'
+        )
+
+        self._init_segments(seg_table(anchor_qry), seg_table(anchor_qryref), caller_resources)
+
+    def untrimmed_aligned(self) -> pl.DataFrame:
+        """Get the untrimmed coordinates of the aligned segments, anchors included.
+
+        The anchors are the untrimmed anchoring record split at the breakpoints. Mapped records are trimmed only
+        against each other.
+
+        :returns: See :meth:`AnchoredInterval.untrimmed_aligned`.
+        """
+        return self._untrimmed
+
+
+_SEG_COLS = [
+    'chrom', 'pos', 'end', 'qry_id', 'qry_pos', 'qry_end', 'filter', 'is_rev', 'align_index', 'qry_order', 'score'
+]
+"""Alignment table columns of segment table rows."""
+
+
+def _split_anchor(
+        row: dict[str, Any],
+        ref_pos: int,
+        ref_end: int,
+        qry_pos: int,
+        qry_end: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Split an alignment record at an insertion (and adjacent deletion) into the anchors on each side.
+
+    :param row: Alignment record.
+    :param ref_pos: Reference position of the left breakpoint.
+    :param ref_end: Reference position of the right breakpoint.
+    :param qry_pos: Query start of the inserted bases.
+    :param qry_end: Query end of the inserted bases.
+
+    :returns: The anchors in query order (head, tail), with the record's other columns (score included) unchanged.
+
+    :raises ValueError: If a breakpoint is not inside the record.
+    """
+    if not (row['pos'] < ref_pos and ref_end < row['end'] and row['qry_pos'] < qry_pos and qry_end < row['qry_end']):
+        raise ValueError(
+            f'Breakpoints (ref={ref_pos}-{ref_end}, qry={qry_pos}-{qry_end}) are not inside alignment record '
+            f'{row["align_index"]} (ref={row["pos"]}-{row["end"]}, qry={row["qry_pos"]}-{row["qry_end"]})'
+        )
+
+    row = {col: row[col] for col in _SEG_COLS}
+
+    if row['is_rev']:
+        # Query order is reverse reference order: the query head aligns right of the breakpoints
+        return (
+            {**row, 'pos': ref_end, 'qry_end': qry_pos},
+            {**row, 'end': ref_pos, 'qry_pos': qry_end},
+        )
+
+    return (
+        {**row, 'end': ref_pos, 'qry_end': qry_pos},
+        {**row, 'pos': ref_end, 'qry_pos': qry_end},
+    )
 
 
 def get_segment_table(

@@ -4,6 +4,7 @@
 __all__ = [
     'call_from_align',
     'call_from_interval',
+    'call_interval',
     'try_variant',
     'find_optimal_svs'
 ]
@@ -142,9 +143,30 @@ def call_from_interval(
     :param min_sum: The sum of the variant score and least anchor score (lesser score of the two anchors) must be
         greater than this value.
 
-    :returns Variant call. If no variant is called, returns a `NullVariant` object.
+    :returns Variant call. If no variant is called, or the anchors cannot support it, returns a `PatchVariant` object.
     """
-    interval = AnchoredInterval(start_index, end_index, df_align, df_align_qryref, caller_resources)
+    return call_interval(
+        AnchoredInterval(start_index, end_index, df_align, df_align_qryref, caller_resources),
+        caller_resources,
+        min_sum=min_sum,
+    )
+
+
+def call_interval(
+        interval: AnchoredInterval,
+        caller_resources: CallerResources,
+        min_sum: float = 0.0,
+) -> Variant:
+    """Call a variant from an interval.
+
+    :param interval: Anchored interval.
+    :param caller_resources: Caller resources.
+    :param min_sum: The sum of the variant score and least anchor score (lesser score of the two anchors) must be
+        greater than this value.
+
+    :returns Variant call. If no variant is called, or the anchors cannot support it, returns a `PatchVariant` object.
+    """
+    start_index, end_index = interval.start_index, interval.end_index
 
     if caller_resources.verbose:
         print(

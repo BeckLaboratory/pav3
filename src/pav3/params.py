@@ -577,10 +577,12 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
         advanced=True
     ),
     _ConfigParamElement(
-        'lg_cpx_min_aligned_prop', 'float', default=0.8,
+        'lg_cpx_min_aligned_prop', 'float', default=const.DEFAULT_LG_CPX_MIN_ALIGNED_PROP,
         min=(0.0, True), max=(1.0, True),
         description='For complex variant calls, require this proportion of the total SV length to be aligned '
-                    'to the reference sequence.',
+                    'to the reference sequence. Large variant calls over remapped insertions (complex variants '
+                    'replacing an insertion, or duplicated regions added to it) are made only if the mapped copies '
+                    'cover this proportion of the inserted bases.',
         advanced=True
     ),
     _ConfigParamElement(

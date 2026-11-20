@@ -126,14 +126,19 @@ class VarRegionKde:
 
             self.df_rl = rl_encoder(self.df_kde)
 
-            # Subset the run-length (RL) table to those in just the variant region, cut the flanks.
+            # Subset the run-length (RL) table to those in just the variant region, cut the flanks. "index" is the
+            # k-mer start (0-based) in the expanded region. Only k-mers inside the region are kept: a k-mer starting
+            # in the region less than k bases from its end reaches into the flank and matches the reference forward
+            # when the breakpoints have homology, and for a novel insertion with no other matching k-mers it would be
+            # the only state in the region.
             expand_l = interval.region_qry.pos - region_qry_exp.pos
             expand_r = region_qry_exp.end - interval.region_qry.end
 
             df_kde_noexp = (
                 self.df_kde
                 .filter(
-                    (pl.col('index') > expand_l) & (pl.col('index') < len(region_qry_exp) - expand_r)
+                    (pl.col('index') >= expand_l)
+                    & (pl.col('index') <= len(region_qry_exp) - expand_r - caller_resources.k_util.k_size)
                 )
             )
 

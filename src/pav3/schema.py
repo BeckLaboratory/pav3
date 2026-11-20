@@ -202,7 +202,9 @@ Fields:
     * discord: IDs of variants this variant was discordant with. For example, a small variant inside a larger deletion
         will have the deletion variant ID in this list). If not empty, then "DISCORD" must also be present in "filter".
     * inner: IDs of a variant this variant was inside of. These are typically small variants inside aligned segments
-        that are part of a larger variant (i.e. duplicated region of an insertion or complex event). If not empty, then
+        that are part of a larger variant (i.e. duplicated region of an insertion or complex event). Variants called on
+        the records of remapped insertions are inside the insertion (or the call replacing it): they describe how the
+        inserted copy differs from its reference source, and always have "INNER" in "filter". If not empty, then
         "INNER" must also be present in "filter".
     * seq_ref_pos: Complex variants only. Start of the reference region "seq" replaces (see seq_ref_end).
     * seq_ref_end: Complex variants only. End of the reference region "seq" replaces. Replacing reference bases

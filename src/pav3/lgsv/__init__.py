@@ -10,6 +10,7 @@ __all__ = [
     'interval',
     'io',
     'region_kde',
+    'remap',
     'resources',
     'struct',
     'variant',

@@ -131,14 +131,19 @@ def _integrate_sources(
     # from `collect_list` so their IDs are versioned after the calls they are derived from (see the write below).
     derived_list = defaultdict(list)
 
+    # Variants called on remapped insertion records (inner variants of the insertions, see below)
+    has_inner = 'inner_insdel' in input
+
     # Parameters controlling how variants are integrated and in what order
     param_dict = {  # do_write, add_discord, filter_discord, filter_inner
-        'inter_cpx':    (True,     True,        False,          False),
-        'inter_insdel': (False,    True,        False,          False),
-        'inter_inv':    (False,    True,        False,          False),
-        'intra_inv':    (True,     True,        True,           True),
-        'intra_insdel': (True,     False,       True,           True),
-        'intra_snv':    (True,     False,       True,           True),
+        'inter_cpx':    (True,          True,        False,          False),
+        'inter_insdel': (False,         True,        False,          False),
+        'inter_inv':    (False,         True,        False,          False),
+        'intra_inv':    (True,          True,        True,           True),
+        'intra_insdel': (not has_inner, False,       True,           True),
+        **({'inner_insdel': (True,      False,       False,          False)} if has_inner else {}),
+        'intra_snv':    (not has_inner, False,       True,           True),
+        **({'inner_snv': (True,         False,       False,          False)} if has_inner else {}),
     }
 
     # do_write: Write variant call table. Set to False for INS/DEL or INV variants until they are all collected
@@ -147,6 +152,16 @@ def _integrate_sources(
     # filter_inner: Apply INNER filter.
     #
     # Note: add_inner is implied by vartype == 'cpx'
+    #
+    # Inner variants ("inner_*" sources) are called on the records mapped from intra-alignment insertions. They describe
+    # how an inserted copy differs from its reference source, not the haplotype at the source, so they all get the
+    # INNER filter and link to the insertion ("inner"), or to the large variant call replacing it, and take its
+    # filters (`pav3.call.integrate.apply_inner_link`).
+
+    # Processed large variant calls ("var_index", "id", "filter") and intra-alignment INS/DEL calls, for inner links
+    df_inter_call = []
+    df_intra_insdel = None
+    df_inner_link = None
 
     for sourcetype_vartype in param_dict.keys():
         # if sourcetype_vartype == 'intra_snv':
@@ -173,6 +188,10 @@ def _integrate_sources(
         if sourcetype_vartype == 'intra_insdel' and 'ins_td' in input:
             df = pav3.call.td.apply_td(df, pl.scan_parquet(input['ins_td']))
 
+        # Large variant calls over remapped insertions (replaced calls are dropped and duplicated regions added)
+        if sourcetype_vartype == 'intra_insdel' and 'inter_remap' in input:
+            df = pav3.lgsv.remap.apply_remap_action(df, pl.scan_parquet(input['inter_remap']))
+
         # Subtypes of insertions with duplicated regions (from the regions, so they match the derived duplications)
         if is_insdel:
             df = pav3.call.integrate.set_ins_dup_subtype(df)
@@ -190,7 +209,7 @@ def _integrate_sources(
             )
 
         # Filter TRIMREF & TRIMQRY
-        if not (is_lg or is_inv):
+        if not (is_lg or is_inv or sourcetype == 'inner'):
             df = pav3.call.integrate.apply_trim_filter(df, df_trim)
 
             # Materialization barrier between the two row-index helpers. `apply_trim_filter` and
@@ -205,6 +224,29 @@ def _integrate_sources(
                 df_discord if filter_discord else None,
                 df_inner if filter_inner else None,
             )
+
+        # Inner variants of remapped insertions
+        if sourcetype == 'inner':
+            if df_inner_link is None:
+                df_inner_link = pav3.call.integrate.remap_inner_link(
+                    df_remap=pl.scan_parquet(input['ins_remapped']),
+                    df_insdel=df_intra_insdel,
+                    df_action=pl.scan_parquet(input['inter_remap']),
+                    df_call=pl.concat(df_inter_call, how='diagonal'),
+                ).collect()
+
+                # Every record belongs to an insertion, kept or replaced by a large variant call
+                n_unlinked = df_inner_link.select(pl.col('_inner_id').is_null().sum()).item()
+
+                if n_unlinked > 0:
+                    raise RuntimeError(
+                        f'{n_unlinked:,d} remapped insertion record(s) are not linked to an insertion or to the large '
+                        f'variant call replacing it'
+                    )
+
+                df_inner_link = df_inner_link.lazy()
+
+            df = pav3.call.integrate.apply_inner_link(df, df_inner_link)
 
         # Version variant IDs prioritizing PASS over non-PASS.
         #
@@ -222,6 +264,12 @@ def _integrate_sources(
         # (DISCORD regions, CPX-derived variants, writes, and cross-source aggregation in `collect_list`) reads from
         # this scan. This keeps large tables off the heap and replaces the previous in-memory `df.collect().lazy()`.
         df = _materialize(df, temp_file_container, sourcetype_vartype)
+
+        if sourcetype == 'inter':
+            df_inter_call.append(df.select('var_index', 'id', 'filter'))
+
+        if sourcetype_vartype == 'intra_insdel':
+            df_intra_insdel = df
 
         # Read CPX segment table
         if sourcetype == 'inter':

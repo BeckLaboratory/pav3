@@ -11,6 +11,8 @@ import pysam
 
 from .expr import dup_region_subtype_expr, dup_subtype_expr, id_snv, id_nonsnv, ins_dup_subtype_expr
 from .. import schema
+from ..align.remap import INS_LINK_KEY, ins_link_key_exprs
+from ..lgsv.remap import REMAP_ACTION_REPLACE
 
 
 def set_base_cols(
@@ -716,3 +718,99 @@ def apply_discord_and_inner_filter(
         df = df.with_columns(pl.col('inner').fill_null(pl.lit([])).cast(schema.VARIANT['inner']))
 
     return df
+
+
+def remap_inner_link(
+        df_remap: pl.LazyFrame,
+        df_insdel: pl.LazyFrame,
+        df_action: pl.LazyFrame,
+        df_call: pl.LazyFrame,
+) -> pl.LazyFrame:
+    """Link remapped insertion records to the call their inner variants belong to.
+
+    Records mapped from an intra-alignment insertion (:func:`pav3.align.remap.map_insertions`) belong to the insertion,
+    or to the large variant call replacing it (:func:`pav3.lgsv.remap.apply_remap_action`).
+
+    :param df_remap: Remapped insertion records ("align_index" and :const:`pav3.align.remap.INS_LINK_SCHEMA`).
+    :param df_insdel: Intra-alignment INS/DEL calls with final IDs.
+    :param df_action: Results of large variant calls over remapped insertions
+        (:const:`pav3.lgsv.remap.REMAP_ACTION_SCHEMA`).
+    :param df_call: Large variant calls with final IDs ("var_index", "id", and "filter").
+
+    :returns: A table of records ("align_index") and the ID ("_inner_id"), filters ("_inner_filter"), and discordant
+        variants ("_inner_discord", empty for large variant calls) of the call they belong to. Records of insertions
+        with no call have null "_inner_id", "_inner_filter", and "_inner_discord".
+    """
+    key = list(INS_LINK_KEY)
+
+    df_insdel_discord = (
+        pl.col('discord') if 'discord' in df_insdel.collect_schema().names()
+        else pl.lit([], dtype=schema.VARIANT['discord']).alias('discord')
+    )
+
+    df_container = pl.concat([
+        (
+            df_insdel
+            .filter(pl.col('vartype') == 'INS')
+            .select(*ins_link_key_exprs(), 'id', 'filter', df_insdel_discord)
+        ),
+        (
+            df_action
+            .filter(pl.col('action') == REMAP_ACTION_REPLACE, pl.col('vartype') == 'INS')
+            .select(*key, 'var_index')
+            .join(df_call.select('var_index', 'id', 'filter'), on='var_index', how='inner')
+            .drop('var_index')
+        ),
+    ], how='diagonal').unique(key, keep='first', maintain_order=True)
+
+    return (
+        df_remap
+        .select('align_index', *key)
+        .join(df_container, on=key, how='left')
+        .select(
+            pl.col('align_index'),
+            pl.col('id').alias('_inner_id'),
+            pl.col('filter').alias('_inner_filter'),
+            pl.col('discord').cast(schema.VARIANT['discord']).alias('_inner_discord'),
+        )
+    )
+
+
+def apply_inner_link(
+        df: pl.LazyFrame,
+        df_link: pl.LazyFrame,
+) -> pl.LazyFrame:
+    """Mark variants called on remapped insertion records as inner variants of the call the record belongs to.
+
+    Every variant gets the INNER filter and the filters of the call (:func:`remap_inner_link`), and "inner" is the
+    call's ID (empty if the record belongs to no call). A call's DISCORD filter comes with its discordant variants
+    ("discord"). These variants describe how an inserted copy differs from its reference source, not the haplotype at
+    the source, so they are never PASS.
+
+    :param df: Variants called on remapped insertion records (one record in "align_source").
+    :param df_link: Records and the calls they belong to (:func:`remap_inner_link`).
+
+    :returns: `df` with "filter", "inner", and "discord" set.
+    """
+    return (
+        df
+        .drop('inner', 'discord', strict=False)
+        .with_columns(pl.col('align_source').list.first().alias('align_index'))
+        .join(df_link, on='align_index', how='left', maintain_order='left')
+        .with_columns(
+            pl.concat_list(
+                'filter',
+                pl.col('_inner_filter').fill_null([]).cast(schema.VARIANT['filter']),
+                pl.lit(['INNER'], dtype=schema.VARIANT['filter']),
+            ).list.unique().list.sort().alias('filter'),
+            (
+                pl.when(pl.col('_inner_id').is_not_null())
+                .then(pl.concat_list(pl.col('_inner_id')))
+                .otherwise(pl.lit([], dtype=schema.VARIANT['inner']))
+                .cast(schema.VARIANT['inner'])
+                .alias('inner')
+            ),
+            pl.col('_inner_discord').fill_null([]).cast(schema.VARIANT['discord']).alias('discord'),
+        )
+        .drop('align_index', '_inner_id', '_inner_filter', '_inner_discord')
+    )

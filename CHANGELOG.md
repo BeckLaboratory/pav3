@@ -88,6 +88,26 @@ https://common-changelog.org/
   inserted bases, an adjacent deletion, or a gap between the two records scoring worse than one 50 bp gap, are not
   TDs. Filtered records (e.g. low MAPQ) on another chromosome or far from the site are left out when the rest of the
   insertion is a TD (a short piece of a split TD can land anywhere).
+- Large variant calls over remapped insertions (rule `call_inter`, when `ins_remap` is on). An insertion whose inserted
+  sequence maps to the reference is called again by the large variant caller: its alignment record, split at the
+  insertion site, anchors both sides, the records mapped from the inserted sequence (without filters) are the segments
+  between the anchors, and a deletion adjacent to the insertion on the same record is the reference gap between them.
+  Insertions that are not tandem duplications are called if they have an adjacent deletion or a copy farther from the
+  site than max(insertion length, 1 kbp) or on another reference sequence (nearer copies are likely tandem repeat
+  units). Insertions on an aligned segment of a large variant call or inside its reference region are not called
+  again. A complex variant or inversion call replaces the insertion and its adjacent deletions (written with the large
+  variant calls); otherwise the insertion keeps its call, and the copies that are not near the site are added to `dup`
+  as dispersed duplications (derived `<DUP>` or `<DUP:INV>`). Calls are used only if the mapped copies cover at least
+  `lg_cpx_min_aligned_prop` (0.8) of the inserted bases: inserted sequence with a small piece matching another locus is
+  often a transposable element insertion matching another copy of the element. Results are in
+  `temp/{asm_name}/call_hap/inter_remap_ins_{hap}.parquet`.
+- Large variant calling calls an inversion from an inverted alignment record that lies inside the query gap between
+  the anchors (e.g. mapped unaligned query sequence) when at most 50 bp of query sequence on each side is unaligned.
+- Inner variants of remapped insertions: SNVs, insertions, and deletions are called on the remapped insertion records
+  (new rule `call_inner_snv_insdel`) and added to the SNV and INS/DEL call tables. They describe how an inserted copy
+  differs from its reference source, not the haplotype at the source, so they all have the `INNER` filter and the
+  filters of the call they belong to (with its `discord` IDs), and `inner` is that call's ID (the insertion, or the
+  call replacing it).
 - Advanced parameters `remap_min_len`, `remap_max_len`, and `remap_max_rep_prop` for `align_remap` and `ins_remap`.
 - Reference minimap2 index for mapping query segments to the reference with mappy (rule `data_ref_mmi`,
   `data/ref/ref.mmi`), and a table of the reference occurrence of each minimizer in the index (rule
@@ -109,6 +129,12 @@ https://common-changelog.org/
   records. Adds the `numba` dependency.
 
 ### Fixed
+- Duplicated regions of large insertions (`dup`) from inverted aligned segments have `is_rev` True (was always
+  unset), so duplications derived from them are `<DUP:INV>` on the same reference sequence.
+- Large variant calling skipped intervals of at least 1,000 query k-mers whose sequence matches the reference forward
+  (likely alignment artifacts), judged by the k-mers inside the query region. The region included k-mers reaching into
+  the flank, which match the reference when the breakpoints have homology, so a novel insertion with breakpoint
+  homology and no other matching k-mers was skipped. Only k-mers inside the region are counted now.
 - Integrating calls (`call_integrate_sources`) read the reference sequence of derived duplications and CPX-derived
   variants by loading whole reference sequences through a one-sequence cache, which reloaded a chromosome for most
   variants when they were spread over many chromosomes. Regions are now read from the indexed FASTA directly (one

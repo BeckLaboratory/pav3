@@ -21,6 +21,7 @@ from typing import Any, Optional
 
 import Bio.Seq
 
+from .. import const
 from ..anno import perfect_homology
 from ..region import Region
 from ..inv import get_inv_qry_regions
@@ -563,37 +564,30 @@ class Variant(ABC):
         Overlapping anchors (the reference region at the variant site, `ref_overlap`) are tandem duplications
         ("is_tandem" True): the query has the region twice in a row. Aligned segments are dispersed duplications
         ("is_tandem" False), as for the duplications derived from complex variants
-        (:func:`pav3.call.integrate.add_cpx_derived`).
+        (:func:`pav3.call.integrate.add_cpx_derived`). "is_rev" is True for segments aligned in the opposite
+        orientation of the anchors (inverted copies) and False for the anchor overlap.
 
         :param ref_overlap: If True, add the reference region if there is a tandem duplication at the variant site.
         """
-        dup_regions = [
-            (Region(**row), False)
+        dup_list = [
+            {**row, 'is_tandem': False}
             for row in (
                 self.interval.df_segment
                 .filter(
                     pl.col('is_aligned'),
                     ~pl.col('is_anchor')
                 )
-                .with_columns(
-                    (pl.col('is_rev') ^ self.qry_rev).alias('is_rev')
-                )
                 .select(
                     'chrom', 'pos', 'end',
-                    pl.lit(False).alias('is_rev'),
-                    pl.col('align_index').alias('pos_align_index'),
-                    pl.col('align_index').alias('end_align_index'),
+                    (pl.col('is_rev') ^ self.qry_rev).alias('is_rev'),
                 )
             ).iter_rows(named=True)
         ]
 
         if ref_overlap and self.interval.len_ref < 0:
-            dup_regions.append((self.region_ref_qrytrim, True))
+            dup_list.append({**self.region_ref_qrytrim.as_dict(), 'is_rev': False, 'is_tandem': True})
 
-        self._dup_list.extend([
-            {**region.as_dict(), 'is_tandem': is_tandem}
-            for region, is_tandem in sorted(dup_regions, key=lambda region_tandem: region_tandem[0])
-        ])
+        self._dup_list.extend(sorted(dup_list, key=lambda dup: (dup['chrom'], dup['pos'], dup['end'])))
 
     #
     # To be overridden
@@ -912,23 +906,8 @@ class InversionVariant(Variant):
                 and df_int.filter('is_aligned').select((pl.col('is_rev') != self.interval.is_rev).all()).item()
                 and df_int.filter('is_aligned').select((pl.col('chrom') == self.interval.chrom).all()).item()
         ):
-            # Get a table of pre-trimmed alignments in the same order as the aligned segments
-            df_align_none = (
-                caller_resources.df_align_none
-                .select(['align_index', 'pos', 'end', 'qry_pos', 'qry_end'])
-                .join(
-                    (
-                        self.interval.df_segment.filter('is_aligned')
-                        .lazy()
-                        .select(['align_index'])
-                    ),
-                    on='align_index',
-                    how='inner',
-                    maintain_order='right'
-                )
-                .sort('pos', 'end')
-                .collect()
-            )
+            # Pre-trimmed alignments of the anchors and the inverted segment in reference order
+            df_align_none = interval.untrimmed_aligned().sort('pos', 'end')
 
             ref_pos_outer = df_align_none[1, 'pos']
             ref_end_outer = df_align_none[1, 'end']
@@ -948,6 +927,18 @@ class InversionVariant(Variant):
 
                 qry_pos_inner = df_align_none[2, 'qry_end']
                 qry_end_inner = df_align_none[0, 'qry_pos']
+
+            if (
+                    qry_pos_inner <= qry_pos_outer and qry_end_outer <= qry_end_inner
+                    and qry_pos_outer - qry_pos_inner <= const.DEFAULT_LG_INV_QRY_FLANK
+                    and qry_end_inner - qry_end_outer <= const.DEFAULT_LG_INV_QRY_FLANK
+            ):
+                # The inverted segment is inside the query gap between the anchors (e.g. an alignment of unaligned
+                # query sequence between records, or of an insertion's sequence), so it does not show how far the
+                # inversion reaches into the anchors on the query. Both query regions are the gap. Only a few
+                # unaligned query bases are allowed around the segment (penalized below); more is inserted sequence
+                # that is not part of a balanced inversion.
+                qry_pos_outer, qry_end_outer = qry_pos_inner, qry_end_inner
 
             if (
                 (ref_pos_outer <= ref_pos_inner)
@@ -990,6 +981,10 @@ class InversionVariant(Variant):
 
         # Try call by KDE
         if self.region_ref_outer is None:
+
+            if not interval.allow_kde_inv:
+                # Query coordinates cannot be lifted to the reference through the interval's alignments
+                return
 
             # Pre-checks before trying inversion by KDE
             if df_int.filter('is_dist').select('len_qry').sum().item() > self.interval.len_qry * 0.1:

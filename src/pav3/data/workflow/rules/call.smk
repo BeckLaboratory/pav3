@@ -33,7 +33,8 @@ def call_ins_remap_files(
         wildcards: dict[str, str]
 ) -> dict[str, str]:
     """
-    Get the tandem duplication annotations of remapped insertions if insertions are remapped.
+    Get the tables of remapped insertions integrated with the calls if insertions are remapped: tandem duplication
+    annotations, the remapped records, and variants called on the remapped records (inner variants).
 
     Args:
         wildcards: Rule wildcards.
@@ -45,6 +46,31 @@ def call_ins_remap_files(
         return {}
 
     return {
+        'ins_td': f'temp/{wildcards["asm_name"]}/call_hap/intra_ins_td_{wildcards["hap"]}.parquet',
+        'ins_remapped': f'results/{wildcards["asm_name"]}/align/{wildcards["hap"]}/ins_remapped.parquet',
+        'inner_insdel': f'temp/{wildcards["asm_name"]}/call_hap/inner_insdel_{wildcards["hap"]}.parquet',
+        'inner_snv': f'temp/{wildcards["asm_name"]}/call_hap/inner_snv_{wildcards["hap"]}.parquet',
+    }
+
+
+def call_inter_remap_files(
+        wildcards: dict[str, str]
+) -> dict[str, str]:
+    """
+    Get remapped insertions for large variant calls over them if insertions are remapped.
+
+    Args:
+        wildcards: Rule wildcards.
+
+    Returns:
+        A dict of input files (empty if "ins_remap" is disabled).
+    """
+    if not pav3.params.PavParams(wildcards['asm_name'], PAV_CONFIG, ASM_TABLE).ins_remap:
+        return {}
+
+    return {
+        'intra_insdel': f'temp/{wildcards["asm_name"]}/call_hap/intra_insdel_{wildcards["hap"]}.parquet',
+        'ins_remapped': f'results/{wildcards["asm_name"]}/align/{wildcards["hap"]}/ins_remapped.parquet',
         'ins_td': f'temp/{wildcards["asm_name"]}/call_hap/intra_ins_td_{wildcards["hap"]}.parquet',
     }
 
@@ -413,6 +439,7 @@ rule call_integrate_sources:
         inter_insdel='temp/{asm_name}/call_hap/inter_insdel_{hap}.parquet',
         inter_inv='temp/{asm_name}/call_hap/inter_inv_{hap}.parquet',
         inter_cpx='temp/{asm_name}/call_hap/inter_cpx_{hap}.parquet',
+        inter_remap='temp/{asm_name}/call_hap/inter_remap_ins_{hap}.parquet',
         intra_inv='temp/{asm_name}/call_hap/intra_inv_{hap}.parquet',
         intra_snv='temp/{asm_name}/call_hap/intra_snv_{hap}.parquet',
         intra_insdel='temp/{asm_name}/call_hap/intra_insdel_{hap}.parquet',
@@ -525,6 +552,7 @@ rule call_ins_remap:
 # Call alignment-truncating SVs.
 rule call_inter:
     input:
+        unpack(call_inter_remap_files),
         align_none='results/{asm_name}/align/{hap}/align_trim-none.parquet',
         align_qry='results/{asm_name}/align/{hap}/align_trim-qry.parquet',
         align_qryref='results/{asm_name}/align/{hap}/align_trim-qryref.parquet',
@@ -536,6 +564,7 @@ rule call_inter:
         pq_cpx=temp('temp/{asm_name}/call_hap/inter_cpx_{hap}.parquet'),
         pq_segment=temp('temp/{asm_name}/call_hap/inter_segment_{hap}.parquet'),
         pq_ref_trace=temp('temp/{asm_name}/call_hap/inter_reftrace_cpx_{hap}.parquet'),
+        pq_remap=temp('temp/{asm_name}/call_hap/inter_remap_ins_{hap}.parquet'),
         dot_tar='results/{asm_name}/call_hap/inter/inter_graph_{asm_name}_{hap}.tar',
     log:
         log='log/call/{asm_name}/call_hap/inter_call_{hap}.log'
@@ -598,6 +627,26 @@ rule call_inter:
                     with tarfile.open(output.dot_tar, 'w') as tar_file:
                         for file in os.listdir(dot_dirname):
                             tar_file.add(os.path.join(dot_dirname, file))
+
+                # Large variant calls over remapped insertions. Complex variants and inversions replace the
+                # intra-alignment calls and are written with the large variant calls.
+                if 'ins_remapped' in input.keys():
+                    remap_call_list = pav3.lgsv.remap.call_remapped_ins(
+                        caller_resources,
+                        df_insdel=pl.scan_parquet(input.intra_insdel),
+                        df_remap=pl.scan_parquet(input.ins_remapped),
+                        df_td=pl.scan_parquet(input.ins_td),
+                        min_aligned_prop=pav_params.lg_cpx_min_aligned_prop,
+                        inter_variants=lgsv_list,
+                    )
+
+                    lgsv_list.extend(
+                        remap_call.variant for remap_call in remap_call_list
+                        if remap_call.action == pav3.lgsv.remap.REMAP_ACTION_REPLACE
+                    )
+
+                else:
+                    remap_call_list = []
 
                 # Expected schemas with additional keys (var_index) for cross-table relations
                 schema_insdel = {
@@ -692,6 +741,22 @@ rule call_inter:
                             var.df_ref_trace
                             .with_columns(pl.lit(row_list[0]['var_index']).alias('var_index'))
                         )
+
+                # Results of calls over remapped insertions (after "var_index" is set on replacing calls)
+                df_remap_action = pav3.lgsv.remap.remap_action_table(remap_call_list)
+
+                print(
+                    'Remapped insertion calls: ' + ', '.join(
+                        f'{action}/{lg_vartype}={n:,d}' for action, lg_vartype, n in (
+                            df_remap_action.filter(pl.col('vartype') == 'INS')
+                            .group_by('action', 'lg_vartype').agg(pl.len())
+                            .sort('action', 'lg_vartype').rows()
+                        )
+                    ),
+                    file=log_file, flush=True
+                )
+
+                df_remap_action.write_parquet(output.pq_remap)
 
                 # Collect and write
                 (
@@ -818,6 +883,34 @@ rule call_intra_inv_flag:
                 )
                 .write_parquet(output.pq_flag)
             )
+
+
+# Call SNV and INS/DEL variants on remapped insertion records (inner variants of the insertions)
+rule call_inner_snv_insdel:
+    input:
+        ins_remapped='results/{asm_name}/align/{hap}/ins_remapped.parquet',
+        ref_fofn='data/ref/ref.fofn',
+        qry_fofn='data/query/{asm_name}/query_{hap}.fofn',
+    output:
+        pq_snv=temp('temp/{asm_name}/call_hap/inner_snv_{hap}.parquet'),
+        pq_insdel=temp('temp/{asm_name}/call_hap/inner_insdel_{hap}.parquet')
+    threads: POLARS_MAX_THREADS
+    run:
+        with pav3.workflow.perf.perf_log(rule, wildcards, PAV_CONFIG, ASM_TABLE):
+            pav_params = pav3.params.PavParams(wildcards.asm_name, PAV_CONFIG, ASM_TABLE)
+
+            ref_fa_filename = pav3.pipeline.expand_fofn(input.ref_fofn)[0]
+            qry_fa_filename = pav3.pipeline.expand_fofn(input.qry_fofn)[0]
+
+            df_snv, df_insdel = pav3.call.intra.variant_tables_snv_insdel(
+                df_align=pl.scan_parquet(input.ins_remapped),
+                ref_fa_filename=str(ref_fa_filename),
+                qry_fa_filename=str(qry_fa_filename),
+                pav_params=pav_params,
+            )
+
+            df_snv.write_parquet(output.pq_snv)
+            df_insdel.write_parquet(output.pq_insdel)
 
 
 # Call intra-alignment SNV and INS/DEL variants
