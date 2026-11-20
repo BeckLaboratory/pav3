@@ -131,6 +131,9 @@ class AnchoredInterval:
     allow_kde_inv: bool = True
     """Inversions may be called from k-mer density (query coordinates are lifted to the reference)."""
 
+    call_source: str = 'INTER'
+    """Call source of variants called on the interval ("call_source" column): inter-alignment, between records."""
+
     def __init__(
             self,
             start_index: int,
@@ -567,6 +570,9 @@ class RemapInsInterval(AnchoredInterval):
     """
 
     allow_kde_inv = False
+
+    call_source = 'INTRA'
+    """Variants called on the interval are intra-alignment variants: the insertion is in one alignment record."""
 
     def __init__(
             self,

@@ -69,7 +69,7 @@ def _interval(len_ins: int, len_del: int) -> SimpleNamespace:
     region_qry = Region('q1', 500, 500 + len_ins)
 
     return SimpleNamespace(
-        start_index=0, end_index=1, df_segment=df_segment, is_rev=False, chrom='chr1',
+        start_index=0, end_index=1, df_segment=df_segment, is_rev=False, chrom='chr1', call_source='INTER',
         seg_len_aligned=[], seg_len_unaligned=[len_ins] if len_ins else [],
         seg_len_or_dup=[], seg_len=[len_ins] if len_ins else [],
         len_outer_dup=0, len_outer_del=len_del, len_qry=len_ins, len_ref=len_del,

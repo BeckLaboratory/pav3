@@ -108,7 +108,7 @@ https://common-changelog.org/
   site than max(insertion length, 1 kbp) or on another reference sequence (nearer copies are likely tandem repeat
   units). Insertions on an aligned segment of a large variant call or inside its reference region are not called
   again. A complex variant or inversion call replaces the insertion and its adjacent deletions (written with the large
-  variant calls); otherwise the insertion keeps its call, and the copies that are not near the site are added to `dup`
+  variant calls, with call source "INTRA" since the variant is inside one alignment record); otherwise the insertion keeps its call, and the copies that are not near the site are added to `dup`
   as dispersed duplications (derived `<DUP>` or `<DUP:INV>`). Calls are used only if the mapped copies cover at least
   `lg_cpx_min_aligned_prop` (0.8) of the inserted bases: inserted sequence with a small piece matching another locus is
   often a transposable element insertion matching another copy of the element. Results are in

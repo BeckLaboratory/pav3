@@ -33,7 +33,7 @@ from .struct import get_ref_trace, smooth_ref_trace, qry_trace_str, ref_trace_st
 
 
 CALL_SOURCE: str = 'INTER'
-"""Variant call source column value."""
+"""Variant call source column value for variants without an interval (see :attr:`AnchoredInterval.call_source`)."""
 
 _REF_TRACE_COLUMNS_PRE = ['#CHROM', 'POS', 'END', 'DEPTH', 'QRY_ID', 'INDEX']
 """Head reference trace columns."""
@@ -66,7 +66,8 @@ class Variant(ABC):
         (`pav3.call.integrate.set_ins_dup_subtype`).
     :ivar varlen: Variant length.
     :ivar filter_set: Set of filter strings initialized to alignment filters.
-    :ivar call_source: Type of evidence supporting the variant call.
+    :ivar call_source: Type of evidence supporting the variant call, from the interval
+        (:attr:`AnchoredInterval.call_source`; "INTRA" for a remapped intra-alignment insertion).
     :ivar var_score: Variant score. Includes a penalty for an off-target variant of the opposite type, which keeps
         large substitutions resolving to complex variants when the optimal path through an alignment is chosen.
     :ivar var_score_primary: Variant score with the off-target penalty removed, or None where there is no
@@ -204,7 +205,7 @@ class Variant(ABC):
             .to_series().to_list()
         )) if interval is not None else set()
 
-        self.call_source = CALL_SOURCE
+        self.call_source = interval.call_source if interval is not None else CALL_SOURCE
 
         self.var_score = float('-inf')
         self.templ_res = False

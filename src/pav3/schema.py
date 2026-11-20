@@ -174,7 +174,9 @@ Fields:
     * qry_end: Query end position (see notes above - Coordinates).
     * qry_rev: If the sequence was reverse-complemented during alignment (see notes above - Coordinates).
     * call_source: A short string in all caps indicating how the variant was identified. "INTRA" is intra-alignment
-        variant calling, "INTER" is inter-alignment variant calling from split alignment records.
+        variant calling, including large variants called over an insertion in one alignment record whose inserted
+        sequence was mapped to the reference. "INTER" is inter-alignment variant calling from split alignment records.
+        "DERIVED" is a variant derived from another call (e.g. a duplication from an insertion).
     * var_score: Variant score based on a scoring model.
     * outer_ref: Outer reference region for inversions (see notes above - Outer inversions).
     * outer_qry: Outer query region for inversions (see notes above - Outer inversions).

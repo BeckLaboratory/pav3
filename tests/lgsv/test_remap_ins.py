@@ -229,6 +229,18 @@ def test_selection(remap_calls):
     assert sorted(remap_calls) == ['q1', 'q10', 'q2', 'q3', 'q4', 'q7', 'q9']
 
 
+def test_call_source(remap_calls):
+    """Calls over a remapped insertion are intra-alignment calls (one record anchors both sides) for any action."""
+    assert {call.action for call in remap_calls.values()} == {'DUP', 'NONE', 'REPLACE'}
+    assert {call.variant.call_source for call in remap_calls.values()} == {'INTRA'}
+
+    assert {
+        row['call_source']
+        for call in remap_calls.values() if call.action == 'REPLACE'
+        for row in call.variant.rows()
+    } == {'INTRA'}
+
+
 def test_inter_exclusions(data):
     """Insertions on an aligned segment of a large variant call or inside its reference region are not called."""
     index = dict(zip(data.df_none['qry_id'], data.df_none['align_index']))

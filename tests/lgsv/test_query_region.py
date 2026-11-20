@@ -71,7 +71,7 @@ def _interval(len_ins: int, len_del: int) -> SimpleNamespace:
     region_qry = Region('q1', 500, 500 + len_ins)
 
     return SimpleNamespace(
-        start_index=0, end_index=1, df_segment=df_segment, is_rev=False, chrom='chr1',
+        start_index=0, end_index=1, df_segment=df_segment, is_rev=False, chrom='chr1', call_source='INTER',
         seg_len_aligned=[], seg_len_unaligned=[len_ins] if len_ins else [],
         seg_len_or_dup=[], seg_len=[len_ins] if len_ins else [],
         len_outer_dup=0, len_outer_del=len_del, len_qry=len_ins, len_ref=len_del,
@@ -164,7 +164,7 @@ def _interval_cpx(len_qry: int, len_dup: int) -> SimpleNamespace:
     }, schema_overrides={'filter': pl.List(pl.String)})
 
     return SimpleNamespace(
-        start_index=0, end_index=2, df_segment=df_segment, is_rev=False, chrom='chr1',
+        start_index=0, end_index=2, df_segment=df_segment, is_rev=False, chrom='chr1', call_source='INTER',
         n_anchor=2, all_anchor_pass=True,
         seg_len_aligned=[200], seg_len_unaligned=[len_qry - 200],
         seg_len_unaligned_or_outer=[len_qry - 200, len_dup], seg_n_aligned=1,
@@ -209,7 +209,7 @@ def _interval_td(len_dup: int, len_ins: int = 0, resolved: bool = True) -> Simpl
     region_qry = Region('q1', 2000, 2000 + len_ins)
 
     return SimpleNamespace(
-        start_index=0, end_index=1, df_segment=df_segment, is_rev=False, chrom='chr1',
+        start_index=0, end_index=1, df_segment=df_segment, is_rev=False, chrom='chr1', call_source='INTER',
         seg_len_aligned=[], seg_len_unaligned=[len_ins] if len_ins else [],
         seg_len_or_dup=[len_dup], seg_len=[len_ins] if len_ins else [],
         len_outer_dup=len_dup, len_outer_del=0, len_qry=len_ins, len_ref=-len_dup,
