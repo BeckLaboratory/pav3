@@ -199,7 +199,7 @@ def _check_hits(df: pl.DataFrame, genome: _Genome, score_model) -> None:
 
 def test_map(genome):
     """Unique duplications map to their source with unique anchors; repeat element hits have no anchors."""
-    seed = AlignSeed(genome.mmi, rep_occ=10)
+    seed = AlignSeed(genome.mmi, rep_occ=10, n_threads=1)
     df = seed.map(genome.queries)
 
     assert df.schema == pl.Schema(SEED_HIT_SCHEMA)
@@ -232,6 +232,31 @@ def test_map(genome):
 
     # Novel: no hits
     assert by_qry['novel'].height == 0
+
+    # Without seed counts
+    seed_cols = ['n_seed', 'n_seed_rep', 'n_ref_seed', 'n_anchor']
+    df_no_stats = seed.map(genome.queries, seed_stats=False)
+    assert df_no_stats.drop(seed_cols).equals(df.drop(seed_cols))
+    assert all(df_no_stats[col].is_null().all() for col in seed_cols)
+
+
+@pytest.mark.parametrize('use_fa', [False, True])
+def test_map_threads(genome, use_fa):
+    """Threaded mapping gives the same hits in the same order, with anchors read from the index or the FASTA."""
+    queries = [(f'{qry_id}_{i}', seq) for i in range(20) for qry_id, seq in genome.queries.items()]
+    ref_fa = genome.fa if use_fa else None
+
+    seed = AlignSeed(genome.mmi, rep_occ=10, ref_fa_filename=ref_fa, n_threads=1)
+    seed_threads = AlignSeed(genome.mmi, rep_occ=10, ref_fa_filename=ref_fa, n_threads=4)
+
+    df = seed.map(queries)
+    assert df.height > 0
+    assert seed_threads.map(queries).equals(df)
+
+    win_pos, win_end = genome.uniq_pos - 30_000, genome.uniq_pos + 30_000
+    df_local = seed.map_local(queries, 'chr1', win_pos, win_end)
+    assert df_local.height > 0
+    assert seed_threads.map_local(queries, 'chr1', win_pos, win_end).equals(df_local)
 
 
 def test_map_local(genome):

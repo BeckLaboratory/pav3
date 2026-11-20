@@ -15,7 +15,6 @@ __all__ = [
     'REF_SPAN_VARTYPE',
     'SVCLAIM_VARTYPE',
     'SEQ_VARTYPE',
-    'alt_subtype_expr',
     'get_headers',
     'init_vcf_fields',
     'vcf_fields_seq_insdel',
@@ -48,7 +47,9 @@ import polars.selectors as cs
 import pysam
 
 from . import __version__
-from .const import FILTER_REASON
+from .const import (
+    DUP_SUBTYPE_DISPERSED, DUP_SUBTYPE_INV, DUP_SUBTYPE_TANDEM, DUP_SUBTYPE_TANDEM_INV, DUP_SUBTYPES, FILTER_REASON,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -156,8 +157,9 @@ INFO_FIELDS = [
     ),
     InfoField(
         'SUBTYPE', 'A', 'String',
-        'Variant subtype. TD for an insertion of a tandem duplication. For CPX, the colon-separated segment types of '
-        'the reference trace (e.g. DEL, NML, INV, DUP).',
+        'Variant subtype. For INS, the duplication carried by the inserted sequence, named as the ALT allele of the '
+        'duplication derived from it (DUP, DUP:TANDEM, DUP:INV, DUP:TANDEM:INV). For CPX, the colon-separated '
+        'segment types of the reference trace (e.g. DEL, NML, INV, DUP).',
     ),
     InfoField(
         'CPX_REF_TRACE', 'A', 'String',
@@ -210,9 +212,11 @@ ALT_FIELDS = [
     AltField('INS', 'Insertion'),
     AltField('DEL', 'Deletion'),
     AltField('INV', 'Inversion'),
-    AltField('DUP', 'Duplication'),
-    AltField('DUP:TANDEM', 'Tandem duplication'),
-    AltField('DUP:INVDUP', 'Inverted duplication'),
+    AltField(DUP_SUBTYPE_DISPERSED, 'Duplication. Dispersed for PAV calls (the copy is not adjacent to the duplicated '
+                                    'region)'),
+    AltField(DUP_SUBTYPE_TANDEM, 'Tandem duplication'),
+    AltField(DUP_SUBTYPE_INV, 'Dispersed inverted duplication on the same reference sequence'),
+    AltField(DUP_SUBTYPE_TANDEM_INV, 'Inverted tandem duplication'),
     AltField('CPX', 'Complex variant'),
 ]
 
@@ -271,25 +275,17 @@ def _encode_info_value(expr: pl.Expr) -> pl.Expr:
     return expr.str.replace_many(INFO_ENCODE)
 
 
-def alt_subtype_expr() -> pl.Expr:
-    """Get an expression for the subtype carried by a symbolic ALT allele, or null where there is none.
+def _alt_has_subtype_expr() -> pl.Expr:
+    """Get an expression that is True where the symbolic ALT allele is the variant subtype.
 
-    Duplication subtypes are encoded in the ALT allele ("<DUP:TANDEM>") rather than INFO/SUBTYPE, following the VCF
-    convention of writing a symbolic allele as a colon-separated list of types and subtypes. Records resolving to a
-    non-null subtype here do not repeat it in INFO/SUBTYPE.
+    Duplication subtypes are encoded in the ALT allele rather than INFO/SUBTYPE, following the VCF convention of
+    writing a symbolic allele as a colon-separated list of types and subtypes. The "varsubtype" of a duplication is
+    the ID of its ALT allele (`pav3.const.DUP_SUBTYPES`, e.g. "<DUP:TANDEM>", or "<DUP>" for a dispersed duplication),
+    and it is not repeated in INFO/SUBTYPE.
 
-    :returns: Expression resolving to the ALT subtype, or null when the subtype stays in INFO/SUBTYPE.
+    :returns: Boolean expression.
     """
-    return (
-        pl.when(pl.col('vartype') != 'DUP')
-        .then(None)
-        .when(pl.col('varsubtype') == 'TD')
-        .then(pl.lit('TANDEM'))
-        .when(pl.col('varsubtype') == 'INVDUP')
-        .then(pl.lit('INVDUP'))
-        .otherwise(None)
-        .cast(pl.String)
-    )
+    return ((pl.col('vartype') == 'DUP') & pl.col('varsubtype').is_in(DUP_SUBTYPES)).fill_null(False)
 
 
 SEQ_VARTYPE = frozenset({'INS', 'DEL', 'SNV'})
@@ -306,7 +302,8 @@ SVCLAIM_VARTYPE = frozenset({'DEL', 'DUP'})
 """Variant types requiring an INFO/SVCLAIM annotation on a symbolic ALT allele.
 
 VCF requires a claim for symbolic DEL and DUP alleles. INS and INV carry an implicit adjacency claim, and a
-sequence-resolved REF and ALT pair leaves nothing to disambiguate.
+sequence-resolved REF and ALT pair leaves nothing to disambiguate. Deletions and direct tandem duplications
+("DUP:TANDEM") claim adjacency ("J"), and other duplications claim abundance ("D", see `standard_info_fields`).
 """
 
 
@@ -858,11 +855,10 @@ def vcf_fields_sym(
 
     :returns: LazyFrame with VCF fields set.
     """
-    subtype_expr = (
-        alt_subtype_expr()
-        if 'varsubtype' in df.collect_schema().names() else
-        pl.lit(None).cast(pl.String)
-    )
+    alt_id = pl.col('vartype').str.to_uppercase()
+
+    if 'varsubtype' in df.collect_schema().names():
+        alt_id = pl.when(_alt_has_subtype_expr()).then(pl.col('varsubtype')).otherwise(alt_id)
 
     # POS is the padding base before the variant (0-based pos - 1, or 1-based pos), and REF is that base. A variant
     # starting at the first base of the chromosome has no base before it and takes the first base.
@@ -886,14 +882,7 @@ def vcf_fields_sym(
                     .cast(pl.String)
                 ).alias('_vcf_ref'),
                 (
-                    pl.concat_str(
-                        pl.lit('<'),
-                        pl.col('vartype').str.to_uppercase(),
-                        pl.when(subtype_expr.is_not_null())
-                        .then(pl.concat_str(pl.lit(':'), subtype_expr))
-                        .otherwise(pl.lit('')),
-                        pl.lit('>')
-                    )
+                    pl.concat_str(pl.lit('<'), alt_id, pl.lit('>'))
                     .alias('_vcf_alt')
                 ),
                 pl.lit(True).alias('_is_sym_alt'),
@@ -1103,13 +1092,32 @@ def standard_info_fields(
         )
 
     if len(cols & {'vartype', '_is_sym_alt'}) == 2:
-        # PAV calls deletions and duplications from non-reference adjacencies between aligned segments, never from
-        # a measure of DNA abundance, so the claim is always adjacency ("J"). A deleted segment relocated
-        # elsewhere in the genome would leave abundance unchanged, and PAV has no way to observe that.
+        # An adjacency claim ("J") on a DEL or DUP asserts a junction between the ends of the region: the bases
+        # flanking a deletion are joined, or the end of a duplicated region is joined to its start (a direct tandem
+        # copy). An abundance claim ("D") asserts only the copy-number change, read as copy number 2 for a DUP allele.
+        #
+        # Deletions and direct tandem duplications are called from that junction ("J"). PAV does not claim abundance
+        # for deletions: a deleted segment relocated elsewhere in the genome would leave it unchanged, and PAV does not
+        # look for that. Other duplications (dispersed or inverted copies) have no junction from the end of the region
+        # to its start, so they claim only the extra copy observed in the haplotype ("D"); the insertion they are
+        # derived from gives the location of the copy. A duplication with no subtype makes no junction claim ("D").
+        is_direct_tandem = (
+            (pl.col('varsubtype') == DUP_SUBTYPE_TANDEM).fill_null(False)
+            if 'varsubtype' in cols else
+            pl.lit(False)
+        )
+
         df = df.with_columns(
             pl.when(pl.col('_is_sym_alt') & pl.col('vartype').is_in(SVCLAIM_VARTYPE))
             .then(
-                pl.col('_vcf_info').list.concat(pl.lit('SVCLAIM=J'))
+                pl.col('_vcf_info').list.concat(
+                    pl.concat_str(
+                        pl.lit('SVCLAIM='),
+                        pl.when((pl.col('vartype') == 'DEL') | is_direct_tandem)
+                        .then(pl.lit('J'))
+                        .otherwise(pl.lit('D')),
+                    )
+                )
             )
             .otherwise('_vcf_info')
             .alias('_vcf_info')
@@ -1119,7 +1127,7 @@ def standard_info_fields(
         # Subtypes the ALT allele already carries (duplications) are not repeated here.
         df = df.with_columns(
             pl.when(
-                (pl.col('varsubtype').str.len_chars() > 0).fill_null(False) & alt_subtype_expr().is_null()
+                (pl.col('varsubtype').str.len_chars() > 0).fill_null(False) & ~_alt_has_subtype_expr()
             )
             .then(
                 pl.col('_vcf_info').list.concat(

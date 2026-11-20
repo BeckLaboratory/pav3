@@ -16,18 +16,13 @@ from pav3.align import op
 from pav3.align.records import check_matched_bases, check_record
 from pav3.align.score import AffineScoreModel, get_score_model
 from pav3.aligner import AlignMode, AlignSizeError, PAVAligner
+from pav3.seq import rev_compl
 
 SCORE_MODELS = {
     'default': get_score_model(),
     'single': AffineScoreModel(score_match=1, score_mismatch=3, score_affine_gap=((5, 2),)),
     'triple': AffineScoreModel(score_match=2, score_mismatch=5, score_affine_gap=((3, 3), (12, 1.5), (40, 0.5))),
 }
-
-_COMP = str.maketrans('ACGTNacgtn', 'TGCANtgcan')
-
-
-def _rev_compl(seq: str) -> str:
-    return seq.translate(_COMP)[::-1]
 
 
 def _brute_force_score(qry: str, ref: str, score_model: AffineScoreModel, mode: AlignMode) -> float:
@@ -281,14 +276,14 @@ def test_to_row_is_valid_record(tmp_path: Path, is_rev: bool):
 
     # Query: random flanks around a mutated copy of ref[100:200], reverse complemented if is_rev
     core_qry = _mutate(ref_seq[100:200], rng, 0.05, 0.02, 0.02)
-    qry_core_oriented = _rev_compl(core_qry) if is_rev else core_qry
+    qry_core_oriented = rev_compl(core_qry) if is_rev else core_qry
     qry_seq = ''.join(rng.choice(bases, 40)) + qry_core_oriented + ''.join(rng.choice(bases, 60))
 
     qry_offset = 40
     qry_sub = qry_seq[qry_offset:qry_offset + len(core_qry)]
 
     if is_rev:
-        qry_sub = _rev_compl(qry_sub)
+        qry_sub = rev_compl(qry_sub)
 
     result = PAVAligner()(qry_sub, ref_seq[90:210], mode='qglobal')
 

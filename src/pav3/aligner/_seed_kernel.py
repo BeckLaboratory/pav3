@@ -17,6 +17,8 @@ __all__ = [
 import numpy as np
 from numba import njit
 
+from ..align import op
+
 U64_MAX = np.uint64(0xffffffffffffffff)
 """Maximum unsigned 64-bit integer (empty minimizer slot)."""
 
@@ -207,7 +209,7 @@ def sketch(codes: np.ndarray, w: int, k: int) -> tuple[np.ndarray, np.ndarray, n
 
 @njit(cache=True, nogil=True)
 def exact_ref_kmer(
-        op_code: np.ndarray, op_len: np.ndarray, ref_pos: int, ref_end: int, kmer_pos: np.ndarray, k: int, op_eq: int,
+        op_code: np.ndarray, op_len: np.ndarray, ref_pos: int, ref_end: int, kmer_pos: np.ndarray, k: int,
 ) -> np.ndarray:
     """Determine which reference k-mers an alignment matches exactly (one "=" operation covers the k-mer).
 
@@ -217,7 +219,6 @@ def exact_ref_kmer(
     :param ref_end: Reference end of the alignment.
     :param kmer_pos: Reference start positions of the k-mers.
     :param k: k-mer size.
-    :param op_eq: Operation code for "=".
 
     :returns: A boolean array, True for k-mers covered by a single "=" operation.
     """
@@ -229,8 +230,8 @@ def exact_ref_kmer(
         code = op_code[i]
         length = op_len[i]
 
-        if code == op_eq or code == 8 or code == 2 or code == 0:  # =, X, D, M consume the reference
-            if code == op_eq:
+        if code == op.EQ or code == op.X or code == op.D or code == op.M:  # Consume the reference
+            if code == op.EQ:
                 for j in range(r, min(r + length, n)):
                     run[j] = i
 

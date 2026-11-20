@@ -227,7 +227,8 @@ def test_tandem_duplication_sequence_is_complete(caller_resources, resolved):
     """A tandem duplication carries its full sequence whether or not trimming exposed the duplicated bases."""
     variant = InsertionVariant(_interval_td(len_dup=1400, resolved=resolved), caller_resources, SimpleNamespace())
 
-    assert variant.varsubtype == 'TD'
+    assert variant.varsubtype is None  # Set from the regions at integration
+    assert [region['is_tandem'] for region in variant.dup] == [True]
     assert variant.varlen == 1400
     assert len(variant.seq) == variant.varlen
 

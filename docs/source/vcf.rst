@@ -147,13 +147,27 @@ Structural variant claims
 -------------------------
 
 VCF requires ``INFO/SVCLAIM`` on symbolic ``DEL`` and ``DUP`` alleles to say whether a call rests on
-a change in DNA abundance, a non-reference adjacency, or both. PAV writes ``J`` for adjacency.
+a change in DNA abundance (``D``), a non-reference adjacency (``J``), or both (``DJ``). An adjacency
+claim asserts a junction between the ends of the region: the bases flanking a deletion are joined, or
+the end of a duplicated region is joined to its start. The specification notes that this rules out a
+dispersed duplication. An abundance claim asserts only the change in copy number, and a ``<DUP>``
+allele with a ``D`` claim is read as copy number 2 for that allele. The claim covers the record
+alone, not related records.
 
-PAV calls deletions and duplications from breakpoints between aligned segments and never measures
-DNA abundance, so it cannot tell whether a deleted segment is absent from the genome or relocated
-elsewhere. Claiming ``DJ`` would assert a copy-number observation PAV has not made. ``INS`` and
-``INV`` carry an implicit adjacency claim and are left unannotated, as are sequence-resolved records,
-where ``REF`` and ``ALT`` leave nothing to disambiguate.
+``J``
+   ``DEL`` and ``<DUP:TANDEM>``. PAV calls these from the junction itself. PAV does not claim
+   abundance for deletions: it does not check whether a deleted segment was relocated elsewhere in
+   the genome, which would leave its copy number unchanged.
+
+``D``
+   ``<DUP>``, ``<DUP:INV>``, and ``<DUP:TANDEM:INV>``. The copy is elsewhere or inverted, so the end of
+   the duplicated region is not joined to its start, and the record claims only the extra copy. The
+   specification describes ``D`` as a call made from a measure of DNA abundance such as read depth;
+   PAV instead observes the extra copy in the assembled haplotype. The insertion the duplication is
+   derived from gives the location and sequence of the copy.
+
+``INS`` and ``INV`` carry an implicit adjacency claim and are left unannotated, as are
+sequence-resolved records, where ``REF`` and ``ALT`` leave nothing to disambiguate.
 
 Deviations from the specification
 ---------------------------------
@@ -170,11 +184,17 @@ Deviations from the specification
    complex variants because the inserted length is more useful to consumers than a missing value.
 
 ``INFO/SUBTYPE`` for duplications
-   Tandem and inverted duplications are written as the ``<DUP:TANDEM>`` and ``<DUP:INVDUP>`` alleles
-   rather than ``INFO/SUBTYPE``, following the VCF convention of writing a symbolic allele as a
-   colon-separated list of types and subtypes. ``INVDUP`` is a PAV-defined subtype; the
-   specification allows implementations to define their own. Other variant types keep their subtype
-   in ``INFO/SUBTYPE``.
+   Duplications carry their subtype in the ALT allele rather than ``INFO/SUBTYPE``, following the
+   VCF convention of writing a symbolic allele as a colon-separated list of types and subtypes:
+   ``<DUP>`` (dispersed), ``<DUP:TANDEM>``, ``<DUP:INV>`` (dispersed and inverted, on the same
+   reference sequence), and ``<DUP:TANDEM:INV>``. ``DUP:TANDEM`` is a subtype the specification
+   recommends. ``DUP:INV`` and ``DUP:TANDEM:INV`` are PAV-defined; the specification allows
+   implementations to define their own. ``INV`` follows ``TANDEM`` so that a tool matching the
+   ``DUP:TANDEM`` prefix also finds inverted tandem duplications. Each duplicated region gets its
+   own subtype, so an insertion copying one region next to the insertion site and another region
+   elsewhere derives a ``<DUP:TANDEM>`` and a ``<DUP>``. An insertion carrying duplications writes
+   the subtype of its longest duplicated region in ``INFO/SUBTYPE``, the same value as its
+   duplication when it has one. Other variant types keep their subtype in ``INFO/SUBTYPE``.
 
 ``INFO/SVTYPE``
    Not written. VCF 4.5 deprecates it as redundant with ``ALT``. The variant type is carried by the

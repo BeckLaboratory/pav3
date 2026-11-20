@@ -24,6 +24,7 @@ set-threads:
   - call_intra_inv=4
   - call_inter=4
   - call_integrate_sources=4
+  - call_ins_remap=4
 
 set-resources:
   - data_ref_info:runtime=240

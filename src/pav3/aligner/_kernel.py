@@ -34,6 +34,8 @@ __all__ = [
 import numpy as np
 from numba import njit
 
+from ..align import op
+
 MODE_GLOBAL: int = 0
 """Both sequences aligned end to end."""
 
@@ -46,12 +48,6 @@ MODE_LOCAL: int = 2
 CODE_DIAG: int = 0
 """Traceback code for H from the diagonal (match or mismatch). E_p is ``1 + p``, F_p is ``1 + k + p``, and the start
 of the alignment is ``1 + 2k``."""
-
-_OP_EQ = 7
-_OP_X = 8
-_OP_I = 1
-_OP_D = 2
-# Must agree with pav3.align.op (EQ, X, I, D). Duplicated as literals for numba.
 
 _NEG_INF = -np.inf
 
@@ -284,7 +280,7 @@ def traceback(
                 break
 
             if h_code == CODE_DIAG:
-                next_op = _OP_EQ if qry[i - 1] == ref[j - 1] else _OP_X
+                next_op = op.EQ if qry[i - 1] == ref[j - 1] else op.X
                 i -= 1
                 j -= 1
             else:
@@ -292,7 +288,7 @@ def traceback(
                 continue
 
         elif state <= k:
-            next_op = _OP_D
+            next_op = op.D
 
             if ((cell >> (h_bits + state - 1)) & 1) == 0:
                 state = 0
@@ -300,7 +296,7 @@ def traceback(
             j -= 1
 
         else:
-            next_op = _OP_I
+            next_op = op.I
 
             if ((cell >> (h_bits + state - 1)) & 1) == 0:
                 state = 0

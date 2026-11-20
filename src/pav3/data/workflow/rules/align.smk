@@ -192,6 +192,7 @@ rule align_tables:
                     flank=pav_params.align_merge_flank,
                     zdrop=pav_params.align_merge_zdrop,
                     zdrop_score_model=pav_params.align_merge_zdrop_model,
+                    n_threads=threads,
                 )
 
                 del df_merge_qry
@@ -216,7 +217,6 @@ rule align_tables:
             if pav_params.align_remap:
                 align_seed = pav3.align.remap.get_remap_seed(
                     input.ref_mmi, input.ref_mmi_occ,
-                    ref_fa_filename=ref_fa_filename,
                     score_model=score_model,
                     n_threads=threads,
                 )
@@ -238,14 +238,7 @@ rule align_tables:
 
                 print(
                     f'Unaligned query sequence mapped ({wildcards.asm_name}-{wildcards.hap}): '
-                    + ', '.join(
-                        f'{status}={n:,d} ({bp:,d} bp, {n_record:,d} records)' for status, n, bp, n_record in (
-                            df_remap_seg.group_by('status')
-                            .agg(pl.len(), pl.col('qry_len').sum(), pl.col('n_record').sum())
-                            .sort('status')
-                            .rows()
-                        )
-                    ),
+                    + pav3.align.remap.status_summary(df_remap_seg),
                     flush=True
                 )
 

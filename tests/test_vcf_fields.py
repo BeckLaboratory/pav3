@@ -47,8 +47,10 @@ def _info(df: pl.LazyFrame) -> str:
 @pytest.mark.parametrize(
     ('vartype', 'varsubtype', 'alt'),
     [
-        ('DUP', 'TD', '<DUP:TANDEM>'),
-        ('DUP', 'INVDUP', '<DUP:INVDUP>'),
+        ('DUP', 'DUP:TANDEM', '<DUP:TANDEM>'),
+        ('DUP', 'DUP:INV', '<DUP:INV>'),
+        ('DUP', 'DUP:TANDEM:INV', '<DUP:TANDEM:INV>'),
+        ('DUP', 'DUP', '<DUP>'),
         ('DUP', None, '<DUP>'),
         ('CPX', 'DEL', '<CPX>'),
         ('INV', None, '<INV>'),
@@ -61,14 +63,15 @@ def test_duplication_subtype_moves_to_alt(ref_fa, vartype, varsubtype, alt):
 
 def test_subtype_not_repeated_in_info():
     """A subtype carried by the ALT allele is not also written to INFO/SUBTYPE."""
-    assert 'SUBTYPE=' not in _info(_frame('DUP', 'TD'))
-    assert 'SUBTYPE=' not in _info(_frame('DUP', 'INVDUP'))
+    for varsubtype in ('DUP', 'DUP:TANDEM', 'DUP:INV', 'DUP:TANDEM:INV'):
+        assert 'SUBTYPE=' not in _info(_frame('DUP', varsubtype))
 
 
 def test_subtype_kept_in_info_for_other_types():
     """Subtypes the ALT allele does not carry stay in INFO/SUBTYPE."""
     assert 'SUBTYPE=DEL' in _info(_frame('CPX', 'DEL'))
-    assert 'SUBTYPE=TD' in _info(_frame('INS', 'TD'))
+    assert 'SUBTYPE=DUP:TANDEM' in _info(_frame('INS', 'DUP:TANDEM'))
+    assert 'SUBTYPE=DUP:TANDEM:INV' in _info(_frame('INS', 'DUP:TANDEM:INV'))
 
 
 def test_null_subtype_is_not_written():
@@ -81,8 +84,10 @@ def test_alt_headers_declare_duplication_subtypes():
     """Subtyped duplication alleles are declared in the header."""
     alt_set = {line for line in get_headers() if line.startswith('##ALT')}
 
-    assert any('ID=DUP:TANDEM' in line for line in alt_set)
-    assert any('ID=DUP:INVDUP' in line for line in alt_set)
+    alt_id_set = {line.split(',')[0].removeprefix('##ALT=<ID=') for line in alt_set}
+
+    assert {'DUP', 'DUP:TANDEM', 'DUP:INV', 'DUP:TANDEM:INV'} <= alt_id_set
+    assert 'DUP:INVDUP' not in alt_id_set
 
 
 def test_pass_filter_is_not_declared():
@@ -90,10 +95,10 @@ def test_pass_filter_is_not_declared():
     assert not any(line.startswith('##FILTER=<ID=PASS,') for line in get_headers())
 
 
-def _info_for(vartype: str, is_sym: bool) -> str:
+def _info_for(vartype: str, is_sym: bool, varsubtype: str | None = None) -> str:
     """Render the INFO column for one variant of a given type and ALT style."""
     df = pl.LazyFrame({
-        'chrom': ['chr1'], 'vartype': [vartype], 'varsubtype': [None],
+        'chrom': ['chr1'], 'vartype': [vartype], 'varsubtype': [varsubtype],
         'pos': [10], 'end': [20], 'varlen': [10], 'seq': ['acgt'],
     }, schema_overrides={'varlen': pl.Int64, 'varsubtype': pl.String}).with_columns(
         pl.lit(is_sym).alias('_is_sym_alt')
@@ -102,10 +107,35 @@ def _info_for(vartype: str, is_sym: bool) -> str:
     return ';'.join(standard_info_fields(df).collect()['_vcf_info'].to_list()[0])
 
 
-@pytest.mark.parametrize('vartype', ['DEL', 'DUP'])
-def test_svclaim_on_symbolic_del_and_dup(vartype):
-    """VCF requires a claim for symbolic DEL and DUP. PAV calls from adjacency, never abundance."""
-    assert 'SVCLAIM=J' in _info_for(vartype, is_sym=True)
+@pytest.mark.parametrize(
+    ('vartype', 'varsubtype', 'claim'),
+    [
+        ('DEL', None, 'J'),
+        ('DUP', 'DUP:TANDEM', 'J'),
+        ('DUP', 'DUP', 'D'),
+        ('DUP', 'DUP:INV', 'D'),
+        ('DUP', 'DUP:TANDEM:INV', 'D'),
+        ('DUP', None, 'D'),
+    ],
+)
+def test_svclaim_on_symbolic_del_and_dup(vartype, varsubtype, claim):
+    """VCF requires a claim for symbolic DEL and DUP.
+
+    Adjacency ("J") for a junction between the ends of the region (deletions, direct tandem duplications), abundance
+    ("D") for duplications without one (dispersed or inverted copies).
+    """
+    info = _info_for(vartype, is_sym=True, varsubtype=varsubtype).split(';')
+
+    assert [field for field in info if field.startswith('SVCLAIM=')] == [f'SVCLAIM={claim}']
+
+
+def test_svclaim_without_subtype_column():
+    """A duplication table without subtypes makes no junction claim."""
+    df = pl.LazyFrame({
+        'chrom': ['chr1'], 'vartype': ['DUP'], 'pos': [10], 'end': [20], 'varlen': [10], 'seq': ['acgt'],
+    }, schema_overrides={'varlen': pl.Int64}).with_columns(pl.lit(True).alias('_is_sym_alt'))
+
+    assert 'SVCLAIM=D' in standard_info_fields(df).collect()['_vcf_info'].to_list()[0]
 
 
 @pytest.mark.parametrize('vartype', ['INS', 'INV', 'CPX'])

@@ -20,8 +20,6 @@ buckets.
 """
 
 __all__ = [
-    'DEFAULT_MMI_K',
-    'DEFAULT_MMI_W',
     'MmiInfo',
     'read_mmi_info',
     'check_mmi',
@@ -41,12 +39,6 @@ import numpy as np
 import polars as pl
 
 from .. import const
-
-DEFAULT_MMI_K: int = const.DEFAULT_REF_MMI_K
-"""Default k-mer size for building a reference index."""
-
-DEFAULT_MMI_W: int = const.DEFAULT_REF_MMI_W
-"""Default minimizer window size for building a reference index."""
 
 _MMI_MAGIC = b'MMI\x02'
 _GZIP_MAGIC = b'\x1f\x8b'
@@ -335,8 +327,8 @@ def check_mmi(
 def build_mmi(
         ref_fa_filename: str | Path,
         mmi_filename: str | Path,
-        k: int = DEFAULT_MMI_K,
-        w: int = DEFAULT_MMI_W,
+        k: int = const.DEFAULT_REF_MMI_K,
+        w: int = const.DEFAULT_REF_MMI_W,
         n_threads: int = 3,
 ) -> MmiInfo:
     """Build a minimap2 index of a reference with mappy.

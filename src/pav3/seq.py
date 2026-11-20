@@ -7,6 +7,7 @@ __all__ = [
     'seq_len',
     'fa_to_record_iter',
     'gfa_to_record_iter',
+    'rev_compl',
 ]
 
 import collections
@@ -22,6 +23,20 @@ import polars as pl
 import pysam
 
 from .region import Region
+
+_COMP = str.maketrans('ACGTUMRWSYKVHDBNacgtumrwsykvhdbn', 'TGCAAKYWSRMBDHVNtgcaakywsrmbdhvn')
+
+
+def rev_compl(seq: str) -> str:
+    """Reverse complement a nucleotide sequence.
+
+    Case is kept, IUPAC codes are complemented, and other symbols are reversed but not changed.
+
+    :param seq: Sequence.
+
+    :returns: Reverse complement.
+    """
+    return seq.translate(_COMP)[::-1]
 
 
 def ref_kmers(

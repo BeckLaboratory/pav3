@@ -13,6 +13,10 @@ __all__ = [
     'qry_order_expr',
     'align_stats',
     'check_table',
+    'apply_lc_filter',
+    'finalize_records',
+    'add_records',
+    'next_align_index',
 ]
 
 import logging
@@ -22,13 +26,11 @@ import polars as pl
 import pysam
 from typing import Iterable, Optional
 
-import Bio.Seq
-
 from .. import const, schema
 
 from ..io import SamStreamer
 from ..region import Region
-from ..seq import region_seq_fasta
+from ..seq import region_seq_fasta, rev_compl
 
 from . import op
 
@@ -38,16 +40,6 @@ from .records import check_record
 from .score import ScoreModel, get_score_model
 
 logger = logging.getLogger(__name__)
-
-
-def _reverse_complement(sequence: str) -> str:
-    """Reverse-complement a nucleotide sequence.
-
-    :param sequence: Sequence.
-
-    :returns: Reverse-complemented sequence.
-    """
-    return str(Bio.Seq.Seq(sequence).reverse_complement())
 
 
 ALIGN_TABLE_SORT_ORDER = ['chrom', 'pos', 'end', 'align_index']
@@ -390,7 +382,7 @@ def sam_to_align_table(
 
                     # Only a primary record (not secondary/supplementary) carries the full contig sequence
                     if collect_qry_seq and qry_id not in qry_seq_map and not (flags & 0x900) and tok[9] != '*':
-                        forward_seq = _reverse_complement(tok[9]) if is_rev else tok[9]
+                        forward_seq = rev_compl(tok[9]) if is_rev else tok[9]
 
                         if len(forward_seq) == full_qry_len:  # Skip hard-clipped primaries (partial SEQ)
                             qry_seq_map[qry_id] = forward_seq
@@ -449,21 +441,7 @@ def sam_to_align_table(
     df = feature_gen(df, df_qry_fai)
 
     # Set filter
-    filter_loc = lc_model(
-        df,
-        existing_score_model=score_model,
-        df_qry_fai=df_qry_fai,
-    )
-
-    df = (
-        df
-        .with_columns(
-            pl.when(pl.Series(filter_loc))
-            .then(pl.col('filter').list.concat(pl.Series(['LCALIGN'])))
-            .otherwise(pl.col('filter'))
-            .alias('filter')
-        )
-    )
+    df = apply_lc_filter(df, lc_model, score_model, df_qry_fai)
 
     # Reference order
     df = df.sort(ALIGN_TABLE_SORT_ORDER)
@@ -1079,3 +1057,104 @@ def check_table(df: pl.LazyFrame | pl.DataFrame) -> None:
         ) + ('...' if n > 3 else '')
 
         raise ValueError(f'Alignment table contains {n} column(s) with null values: {null_vals}')
+
+
+def apply_lc_filter(
+        df: pl.DataFrame,
+        lc_model: Optional[LCAlignModel],
+        score_model: ScoreModel,
+        df_qry_fai: pl.DataFrame,
+) -> pl.DataFrame:
+    """Add the "LCALIGN" filter to records the low-confidence alignment model flags.
+
+    :param df: Alignment records with features.
+    :param lc_model: Low-confidence alignment model, or None to return `df` unchanged.
+    :param score_model: Alignment score model of the features in `df`.
+    :param df_qry_fai: Query sequence lengths.
+
+    :returns: `df` with "filter" updated.
+    """
+    if lc_model is None or df.height == 0:
+        return df
+
+    filter_loc = lc_model(df, existing_score_model=score_model, df_qry_fai=df_qry_fai)
+
+    return df.with_columns(
+        pl.when(pl.Series(filter_loc))
+        .then(pl.col('filter').list.concat(pl.Series(['LCALIGN'])))
+        .otherwise(pl.col('filter'))
+        .alias('filter')
+    )
+
+
+def finalize_records(
+        df_new: pl.DataFrame,
+        df_qry_fai: pl.DataFrame,
+        score_model: ScoreModel,
+        lc_model: Optional[LCAlignModel] = None,
+        df_table: Optional[pl.DataFrame] = None,
+) -> pl.DataFrame:
+    """Compute features and the low-confidence filter for new alignment records.
+
+    :param df_new: New records with the :const:`pav3.schema.ALIGN` columns. Other columns not in `df_table` are kept
+        after the table columns.
+    :param df_qry_fai: Query sequence lengths.
+    :param score_model: Alignment score model.
+    :param lc_model: Low-confidence alignment model, or None to skip it.
+    :param df_table: Alignment table the records will be added to. Records get its columns (features are computed for
+        its columns that are not :const:`pav3.schema.ALIGN` columns) and types. If None, records get the
+        :const:`pav3.schema.ALIGN` columns and the default features.
+
+    :returns: Records with features.
+    """
+    if df_table is not None:
+        cols = list(df_table.columns)
+        table_schema = {col: dtype for col, dtype in df_table.schema.items()}
+    else:
+        cols = list(schema.ALIGN.keys()) + list(FeatureGenerator.get_feature_list(None))
+        table_schema = {}
+
+    feature_cols = [col for col in cols if col not in schema.ALIGN]
+
+    df = FeatureGenerator(features=feature_cols or None, score_model=score_model, force_all=True)(
+        df_new, df_qry_fai=df_qry_fai
+    )
+
+    df = apply_lc_filter(df, lc_model, score_model, df_qry_fai)
+
+    return (
+        df
+        .select(*cols, *[col for col in df_new.columns if col not in cols])
+        .cast(table_schema)
+    )
+
+
+def add_records(df: pl.DataFrame, df_new: pl.DataFrame) -> pl.DataFrame:
+    """Add records to an alignment table, update query order, sort, and check the table.
+
+    :param df: Alignment table.
+    :param df_new: Records to add (with the columns of `df`; other columns are dropped).
+
+    :returns: Alignment table with the new records.
+    """
+    df = (
+        pl.concat([df, df_new.select(df.columns).cast(df.schema)])
+        .with_columns(qry_order_expr())
+        .sort(ALIGN_TABLE_SORT_ORDER)
+    )
+
+    check_table(df)
+
+    return df
+
+
+def next_align_index(df: pl.DataFrame | pl.LazyFrame) -> int:
+    """Get the alignment index after the highest index in a table.
+
+    :param df: Alignment table.
+
+    :returns: One more than the highest "align_index", or 0 for an empty table.
+    """
+    max_index = df.lazy().select(pl.col('align_index').max()).collect().item()
+
+    return int(max_index) + 1 if max_index is not None else 0

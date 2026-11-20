@@ -154,17 +154,7 @@ class AlignResult:
             if qry_end > qry_len:
                 raise ValueError(f'Query end exceeds the query length: {qry_end:,d} > {qry_len:,d}')
 
-            clip_l, clip_r = (qry_len - qry_end, qry_pos) if is_rev else (qry_pos, qry_len - qry_end)
-
-            op_list = [op_arr]
-
-            if clip_l > 0:
-                op_list.insert(0, np.array([[op.H, clip_l]], dtype=op_arr.dtype))
-
-            if clip_r > 0:
-                op_list.append(np.array([[op.H, clip_r]], dtype=op_arr.dtype))
-
-            op_arr = np.concatenate(op_list, axis=0)
+            op_arr = op.add_hard_clip(op_arr, qry_pos, qry_end, qry_len, is_rev)
 
         row: dict[str, Any] = {
             'chrom': chrom,

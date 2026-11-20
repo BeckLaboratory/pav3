@@ -17,14 +17,9 @@ from pav3.align.records import check_matched_bases, check_record
 from pav3.align.score import get_score_model
 from pav3.align.tables import sam_to_align_table
 from pav3.align.trim import trim_alignments_qry
+from pav3.seq import rev_compl
 
 MIN_MAPQ = 20
-
-_COMP = str.maketrans('ACGT', 'TGCA')
-
-
-def _rev_compl(seq: str) -> str:
-    return seq.translate(_COMP)[::-1]
 
 
 def _random_seq(rng: np.random.Generator, n: int) -> str:
@@ -48,7 +43,7 @@ class _Data:
         self.ref_seq = ref_seq
         self.qry_fwd = qry_seq  # Query in reference orientation
         self.is_rev = is_rev
-        self.qry_seq = _rev_compl(qry_seq) if is_rev else qry_seq
+        self.qry_seq = rev_compl(qry_seq) if is_rev else qry_seq
         self.records = []
 
         self.ref_fa = str(tmp_path / 'ref.fa')
@@ -272,6 +267,65 @@ def test_merge_chain(tmp_path):
 
     assert data.df_filled['flank_align_index'].to_list() == [{'up': 0, 'dn': 1}, {'up': 1, 'dn': 2}]
     assert data.df_filled['align_index'].to_list() == [row['align_index']] * 2
+
+
+@pytest.mark.parametrize('is_rev', [False, True])
+def test_merge_threads(tmp_path, is_rev):
+    """Merging with threads gives the same records and merge table as merging without threads.
+
+    A short fragment lies between two gaps, and the second gap has a repeat unit insertion in a tandem repeat that
+    starts in the short fragment. The second fill places the insertion at the start of the fill, so it is retried with
+    a larger flank, and the retry cuts back past the short fragment into the first fill. Fills aligned in parallel
+    between source records cannot make that cut, so the fill is aligned again when merging. The filled locus of the
+    second junction then starts upstream of the short fragment, and its upstream flanking record is the first fragment.
+    """
+    rng = np.random.default_rng(7)
+    ref_seq = list(_random_seq(rng, 6000))
+    ref_seq[1110:1200] = list('CAG' * 30)
+    ref_seq = ''.join(ref_seq)
+
+    qry_seq = (
+        ref_seq[:1000]
+        + _snvs(ref_seq[1000:1100], rng, 10)
+        + ref_seq[1100:1185]
+        + 'CAG'  # Repeat unit insertion
+        + ref_seq[1185:1210]
+        + _snvs(ref_seq[1210:1280], rng, 8)
+        + ref_seq[1280:3000]
+        + ref_seq[3080:4000]  # 80 bp deletion
+        + _snvs(ref_seq[4000:4100], rng, 15)
+        + ref_seq[4100:6000]
+    )
+
+    data = _Data(tmp_path, ref_seq, qry_seq, is_rev=is_rev)
+    data.add(0, 0, 990)
+    data.add(1105, 1105, 70)  # Short fragment between two gaps
+    data.add(1285, 1288, 1700)
+    data.add(3090, 3013, 900)
+    data.add(4110, 4033, 1890)
+
+    df_none, df_merged, df_merge = data.merge(n_threads=1)  # Also checks the filled loci
+
+    assert df_merged.height == 1
+    assert df_merge['status'].to_list() == ['MERGED'] * 4
+
+    if not is_rev:
+        # The retried fill cuts back past the short fragment, so the record upstream of it is the first fragment
+        assert df_merge['flank'].to_list() == [50, 100, 50, 50]
+        assert df_merge['flank_up'].to_list() == [0, 0, 2, 3]
+        assert df_merge['index_l'].to_list() == [0, 1, 2, 3]
+    else:
+        assert df_merge['flank_up'].to_list() == df_merge['index_l'].to_list()
+
+    df_qry = trim_alignments_qry(df_none, data.df_qry_fai)
+
+    for n_threads in (2, 4):
+        df_merged_t, df_merge_t = merge_alignments(
+            df_none, df_qry, data.ref_fa, data.qry_fa, data.df_qry_fai, n_threads=n_threads
+        )
+
+        assert df_merged_t.equals(df_merged)
+        assert df_merge_t.equals(df_merge)
 
 
 def test_reject_unrelated_insertion(tmp_path):

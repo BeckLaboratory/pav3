@@ -32,6 +32,7 @@ https://common-changelog.org/
   of its minimizers above the minimap2 repeat threshold), sequence without minimizers, and sequence longer than 1 Mbp
   are not mapped, and alignments below `min_mapq` are not added (arbitrary placements would become anchors and
   segments of large variants). `align_tables` now loads the minimap2 index (about 10 GB for a human reference).
+  Segments are mapped with the rule's threads (4 in the default profile).
 - Alignment tables have a new `alignment_source` column: 0 for aligner records, 1 for merged records, 2 for mapped
   unaligned sequence, and 3 for remapped insertions.
 - The default minimap2 alignment preset is `-x asm5` (was `-x asm20`). Alignment records minimap2 fragments with this
@@ -46,16 +47,47 @@ https://common-changelog.org/
   written to `results/{asm_name}/align/{hap}/align_premerge.parquet`. Merged records are re-scored and get new
   alignment indexes numbered after the highest pre-merge index. Each candidate junction is reported in
   `align_merge.parquet`, and `align_merge_filled_loci.parquet` gives the reference and query regions of merged records
-  aligned by merging with the pre-merge records flanking each one, so variants called in them can be identified.
+  aligned by merging with the pre-merge records flanking each one, so variants called in them can be identified. The
+  upstream flanking record is the record before the fill on the query (`flank_up` in `align_merge.parquet`), which is
+  an earlier record of the chain when a retried fill cuts back past a short record into the previous fill.
   Tuning parameters (advanced): `align_merge_max_gap`, `align_merge_flank`, `align_merge_zdrop`, and
-  `align_merge_zdrop_model`.
+  `align_merge_zdrop_model`. Gaps are aligned in parallel with the rule's threads (4 in the default profile); the
+  result does not depend on the number of threads.
+- **Breaking:** Duplication subtypes (`varsubtype`) are the ID of the duplication's VCF ALT allele: `DUP`
+  (dispersed), `DUP:TANDEM`, `DUP:INV` (dispersed and inverted, on the same reference sequence), or `DUP:TANDEM:INV`.
+  Tandem is decided for each duplicated region where it is found: the `dup` struct has a new `is_tandem` field, True
+  for overlapping anchors of a large insertion or complex variant and for tandem duplications of remapped insertions,
+  and False for aligned segments. A duplication derived from an insertion takes the subtype of its region, so a large
+  insertion with an adjacent and a distant region derives a `<DUP:TANDEM>` and a `<DUP>`. The insertion takes the
+  subtype of its longest region, so an insertion with one region has the same subtype as the duplication derived from
+  it, written to `INFO/SUBTYPE` (was `TD` for tandem duplications and none otherwise). Inverted duplications are
+  written as `<DUP:INV>` or `<DUP:TANDEM:INV>` (was `<DUP:INVDUP>`), and duplications from overlapping anchors of a
+  complex variant as `<DUP:TANDEM>` (was `<DUP>`).
+- **Breaking:** VCF `INFO/SVCLAIM` is `D` (abundance) for `<DUP>`, `<DUP:INV>`, and `<DUP:TANDEM:INV>` (was `J`). An
+  adjacency claim on a duplication asserts that the end of the duplicated region is joined to its start, which is
+  not true of a dispersed or inverted copy. `<DEL>` and `<DUP:TANDEM>` keep `J`.
 
 ### Added
 - Remapped insertions: the inserted sequence of intra-alignment insertions (at least 50 bp) is mapped to the
   reference in query orientation (new rule `call_ins_remap`, parameter `ins_remap`, on by default) and written to
   `results/{asm_name}/align/{hap}/ins_remapped.parquet` as alignment records (`alignment_source` 3, alignment indexes
   after the highest index in the alignment tables) with columns linking each record to its insertion (`var_id`,
-  `var_align_index`, `var_qry_pos`, `var_qry_end`). The records are not used by variant calling yet.
+  `var_align_index`, `var_qry_pos`, `var_qry_end`). Among equally scoring alignments of the inserted sequence (e.g.
+  the copies of a tandem repeat array), the one in the same orientation with an end nearest the insertion site is
+  used. Insertions are mapped with the rule's threads (4 in the default profile).
+- Tandem duplications of remapped insertions: an insertion whose sequence maps in one record next to its insertion
+  site, or in two records meeting at the site in the order of a rotated copy (end of the duplicated region
+  first, then its start), is annotated as a tandem duplication (`varsubtype` `DUP:TANDEM`, or `DUP:TANDEM:INV` for an
+  inverted copy, duplicated region in `dup`), and the duplication is added to the derived callset. The insertion call
+  is not moved. The tolerance is 10% of the insertion length (at most 50 bp). A copy containing the site with both
+  ends more than 50 bp from it is a TD only if the inserted sequence aligns about as well (within one 50 bp gap) to the
+  reference copy of the same length starting or ending at the site, which is then the duplicated region (a tandem
+  repeat expansion; in unique sequence, such a copy is two adjacent copies rather than one). Copies (one record) or
+  junctions (two records) farther from the site than the tolerance, insertions with an adjacent deletion longer than the tolerance, duplicated
+  regions whose length differs from the aligned inserted bases by more than the tolerance, and copies with unaligned
+  inserted bases, an adjacent deletion, or a gap between the two records scoring worse than one 50 bp gap, are not
+  TDs. Filtered records (e.g. low MAPQ) on another chromosome or far from the site are left out when the rest of the
+  insertion is a TD (a short piece of a split TD can land anywhere).
 - Advanced parameters `remap_min_len`, `remap_max_len`, and `remap_max_rep_prop` for `align_remap` and `ins_remap`.
 - Reference minimap2 index for mapping query segments to the reference with mappy (rule `data_ref_mmi`,
   `data/ref/ref.mmi`), and a table of the reference occurrence of each minimizer in the index (rule
@@ -64,10 +96,11 @@ https://common-changelog.org/
   stores sequences. PAV builds the index with `-k19 -w10` (advanced parameters `ref_mmi_k` and `ref_mmi_w`). These
   parameters can only be set in `pav.yaml`, not per assembly. Adds the `mappy` dependency (builds from source on
   Linux; needs a C compiler and zlib headers).
-- `pav3.aligner.seed`: seeding and mapping query segments against the reference minimap2 index (API only; not used by
-  the workflow yet). `AlignSeed` maps segments with mappy (genome-wide or in a reference window) and annotates each hit
-  with its unique anchors: reference minimizers in the hit that occur once in the reference and that the hit matches
-  exactly. `MinimizerOcc` reads genome-wide minimizer occurrence counts from the index (minimap2 skips high-occurrence
+- `pav3.aligner.seed`: seeding and mapping query segments against the reference minimap2 index (used by
+  `align_remap` and `ins_remap`). `AlignSeed` maps segments with mappy (genome-wide or in a reference window) in
+  parallel threads (mappy releases the Python global interpreter lock) and can annotate each hit with its unique
+  anchors: reference minimizers in the hit that occur once in the reference and that the hit matches exactly.
+  `MinimizerOcc` reads genome-wide minimizer occurrence counts from the index (minimap2 skips high-occurrence
   minimizers when mapping, so mapping alone cannot show that a segment is a high-copy repeat such as a mobile
   element). Query minimizers are computed exactly as minimap2 computes them (numba port of `mm_sketch()`).
   `AlignSeed.ref_seeds` lists the reference minimizers of a hit and marks its unique anchors.
@@ -76,6 +109,10 @@ https://common-changelog.org/
   records. Adds the `numba` dependency.
 
 ### Fixed
+- Integrating calls (`call_integrate_sources`) read the reference sequence of derived duplications and CPX-derived
+  variants by loading whole reference sequences through a one-sequence cache, which reloaded a chromosome for most
+  variants when they were spread over many chromosomes. Regions are now read from the indexed FASTA directly (one
+  HG00096 haplotype with about 2,000 derived duplications: 5.6 minutes to 11 seconds).
 - Alignment trimming chose cut-sites that maximized the alignment score removed, which kept variants (mismatches and gaps)
   in the trimmed overlap instead of removing them. Cut-sites now minimize the score lost, so trimming removes more and
   larger variants.

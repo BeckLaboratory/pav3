@@ -8,9 +8,14 @@ __all__ = [
     'sort_expr',
     'qry_region_expr',
     'id_expr',
+    'dup_subtype_expr',
+    'dup_region_subtype_expr',
+    'ins_dup_subtype_expr',
 ]
 
 import polars as pl
+
+from ..const import DUP_SUBTYPE_DISPERSED, DUP_SUBTYPE_INV, DUP_SUBTYPE_TANDEM, DUP_SUBTYPE_TANDEM_INV
 
 
 def id_snv() -> pl.Expr:
@@ -88,4 +93,77 @@ def id_expr() -> pl.Expr:
         .then(id_snv_expr)
         .otherwise(id_nonsnv_expr)
         .alias('id')
+    )
+
+
+def dup_subtype_expr(
+        tandem: pl.Expr,
+        inv: pl.Expr,
+) -> pl.Expr:
+    """Get the duplication subtype ("varsubtype") from whether a copy is tandem and whether it is inverted.
+
+    Null values are read as False. Callers decide what "inverted" means for a copy on another reference sequence (see
+    `pav3.const.DUP_SUBTYPE_DISPERSED`).
+
+    :param tandem: Boolean expression, True if the copy is adjacent to the duplicated region.
+    :param inv: Boolean expression, True if the copy is in the opposite orientation of the duplicated region.
+
+    :returns: String expression with one of the `pav3.const.DUP_SUBTYPES` values.
+    """
+    tandem = tandem.fill_null(False)
+    inv = inv.fill_null(False)
+
+    return (
+        pl.when(tandem & inv)
+        .then(pl.lit(DUP_SUBTYPE_TANDEM_INV))
+        .when(tandem)
+        .then(pl.lit(DUP_SUBTYPE_TANDEM))
+        .when(inv)
+        .then(pl.lit(DUP_SUBTYPE_INV))
+        .otherwise(pl.lit(DUP_SUBTYPE_DISPERSED))
+        .cast(pl.String)
+    )
+
+
+def dup_region_subtype_expr(
+        dup: pl.Expr,
+        chrom: pl.Expr,
+) -> pl.Expr:
+    """Get the subtype of one duplicated region copied by a variant.
+
+    Tandem comes from the region ("is_tandem": the copy is adjacent to the region, set where the region is found), and
+    inverted from the region's orientation ("is_rev") on the variant's reference sequence only.
+
+    :param dup: Struct expression, one element of a "dup" column (:const:`pav3.schema.VARIANT`).
+    :param chrom: Reference sequence of the variant carrying the copy.
+
+    :returns: String expression with one of the `pav3.const.DUP_SUBTYPES` values.
+    """
+    return dup_subtype_expr(
+        dup.struct.field('is_tandem'),
+        dup.struct.field('is_rev') & (dup.struct.field('chrom') == chrom),
+    )
+
+
+def ins_dup_subtype_expr() -> pl.Expr:
+    """Get the subtype of an insertion from its duplicated regions ("dup").
+
+    An insertion with one region has the subtype of that region, so it matches the duplication derived from it
+    (:func:`pav3.call.integrate.add_ins_derived`). With several regions, the longest one decides (the first in "dup"
+    if tied): the insertion is mostly a copy of that region.
+
+    :returns: String expression with one of the `pav3.const.DUP_SUBTYPES` values, or null without regions. Uses
+        columns "dup" and "chrom".
+    """
+    longest = pl.col('dup').list.eval(
+        pl.element().sort_by(
+            pl.element().struct.field('end') - pl.element().struct.field('pos'),
+            descending=True, maintain_order=True,
+        )
+    ).list.first()
+
+    return (
+        pl.when((pl.col('dup').list.len() > 0).fill_null(False))
+        .then(dup_region_subtype_expr(longest, pl.col('chrom')))
+        .otherwise(pl.lit(None, dtype=pl.String))
     )

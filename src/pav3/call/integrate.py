@@ -7,10 +7,10 @@ from pathlib import Path
 from typing import Optional
 
 import polars as pl
+import pysam
 
-from .expr import id_snv, id_nonsnv
+from .expr import dup_region_subtype_expr, dup_subtype_expr, id_snv, id_nonsnv, ins_dup_subtype_expr
 from .. import schema
-from ..seq import LRUSequenceCache
 
 
 def set_base_cols(
@@ -236,8 +236,12 @@ def add_ins_derived(
     """Identify duplications that can be derived from insertions.
 
     An insertion placing a copy of a reference region is also a duplication of that region. The regions are
-    annotated on the insertion by `pav3.lgsv.variant.Variant.seg_aligned_to_dup`, and one duplication is emitted
-    for each.
+    annotated on the insertion ("dup") by `pav3.lgsv.variant.Variant.seg_aligned_to_dup` for large variants and by
+    `pav3.call.td` for tandem duplications of intra-alignment insertions, and one duplication is emitted for each.
+    Each duplication gets the subtype of its region (:func:`pav3.call.expr.dup_region_subtype_expr`): tandem if the
+    region is ("is_tandem" in "dup"), and inverted if it is ("is_rev") and on the insertion's reference sequence. An
+    insertion with one duplicated region has the same subtype as the duplication derived from it
+    (:func:`set_ins_dup_subtype`).
 
     Note that the final variant ID must be set before calling this function or variant IDs linking derived variants
     to their sources will be broken ("id" column in `df`).
@@ -268,18 +272,14 @@ def add_ins_derived(
             pl.lit('DERIVED').alias('call_source'),
             pl.col('filter').list.concat([pl.lit(['DERIVED']).cast(pl.List(pl.String))]).alias('filter'),
             pl.lit('DUP').cast(schema.VARIANT['vartype']).alias('vartype'),
-            (
-                pl.when(pl.col('varsubtype') == 'TD')
-                .then(pl.lit('TD'))
-                .otherwise(None)
-                .cast(schema.VARIANT['varsubtype'])
-                .alias('varsubtype')
-            ),
+            pl.col('chrom').alias('_ins_chrom'),
             pl.col('dup'),
         )
         .explode('dup')
         .select(
-            pl.exclude('dup'),
+            pl.exclude('dup', '_ins_chrom'),
+            dup_region_subtype_expr(pl.col('dup'), pl.col('_ins_chrom'))
+            .cast(schema.VARIANT['varsubtype']).alias('varsubtype'),
             pl.col('dup').struct.field('chrom').cast(schema.VARIANT['chrom']).alias('chrom'),
             pl.col('dup').struct.field('pos').cast(schema.VARIANT['pos']).alias('pos'),
             pl.col('dup').struct.field('end').cast(schema.VARIANT['end']).alias('end'),
@@ -289,31 +289,61 @@ def add_ins_derived(
         )
     )
 
-    # Rows are grouped by chromosome while the sequences are read so the sequence cache holds one chromosome at a
-    # time, then restored to their original order.
-    with LRUSequenceCache(str(ref_fa), 1) as ref_cache:
-        df_derived = (
-            df_derived
-            .with_row_index('_seq_index')
-            .sort('chrom')
-            .with_columns(
-                pl.struct('chrom', 'pos', 'end')
-                .map_elements(
-                    lambda vals: ref_cache[vals['chrom']][vals['pos']:vals['end']],
-                    return_dtype=pl.String,
-                )
-                .cast(schema.VARIANT['seq'])
-                .alias('seq')
-            )
-            .sort('_seq_index')
-            .drop('_seq_index')
-            .collect()  # Must collect while the sequence cache is open
-            .lazy()
-        )
+    df_derived = _add_ref_seq(df_derived, ref_fa)
 
     collect_list['dup'].append(
         df_derived.with_columns(id_nonsnv().alias('id'))
     )
+
+
+def set_ins_dup_subtype(
+        df: pl.LazyFrame,
+) -> pl.LazyFrame:
+    """Set the subtype of insertions with duplicated regions ("dup").
+
+    The subtype comes from the regions (:func:`pav3.call.expr.ins_dup_subtype_expr`), so an insertion with one region
+    has the subtype of the duplication derived from it (:func:`add_ins_derived`). Other variants are unchanged.
+
+    :param df: Variant table.
+
+    :returns: Variant table with "varsubtype" set on insertions with duplicated regions.
+    """
+    if not {'dup', 'varsubtype', 'vartype', 'chrom'} <= set(df.collect_schema().names()):
+        return df
+
+    return df.with_columns(
+        pl.when((pl.col('vartype') == 'INS') & (pl.col('dup').list.len() > 0).fill_null(False))
+        .then(ins_dup_subtype_expr())
+        .otherwise(pl.col('varsubtype'))
+        .cast(schema.VARIANT['varsubtype'])
+        .alias('varsubtype')
+    )
+
+
+def _add_ref_seq(
+        df: pl.LazyFrame,
+        ref_fa: Path | str,
+) -> pl.LazyFrame:
+    """Set "seq" to the reference sequence over each variant's region ("chrom", "pos", "end").
+
+    Regions are read from the indexed FASTA file one at a time. Reading whole reference sequences through a cache is
+    much slower when variants are spread over many reference sequences: Polars does not apply a function to rows in
+    sorted order, so a cache holding one sequence reloads a whole chromosome for most rows.
+
+    :param df: Variant table.
+    :param ref_fa: Reference FASTA filename (indexed).
+
+    :returns: Collected variant table with "seq", as a lazy frame.
+    """
+    df = df.collect()
+
+    with pysam.FastaFile(str(ref_fa)) as fa:
+        seq = [
+            fa.fetch(chrom, pos, end) if chrom is not None and pos is not None and end is not None else None
+            for chrom, pos, end in df.select('chrom', 'pos', 'end').iter_rows()
+        ]
+
+    return df.with_columns(pl.Series('seq', seq, dtype=schema.VARIANT['seq'])).lazy()
 
 
 def apply_trim_filter(
@@ -380,7 +410,8 @@ def add_cpx_derived(
     Calls variants of two types:
 
         * DEL: Skipped bases between anchoring alignments at the outer breakpoint site.
-        * DUP: Duplicated bases between anchoring alignments or small aligned segments within a CPX event.
+        * DUP: Duplicated bases between anchoring alignments (tandem, "DUP:TANDEM") or small aligned segments within
+          a CPX event (dispersed, "DUP" or "DUP:INV").
 
     :param df: Table of variant calls.
     :param df_segment: Variant segment table.
@@ -439,6 +470,14 @@ def add_cpx_derived(
             ).alias('_inv_dup')
         )
         .filter(pl.col('vartype').is_not_null())
+        .with_columns(
+            # Overlapping anchors place the second copy next to the first: a tandem duplication
+            pl.when(pl.col('vartype') == 'DUP')
+            .then(dup_subtype_expr(pl.lit(True), pl.col('_inv_dup')))
+            .otherwise(None)
+            .cast(schema.VARIANT['varsubtype'])
+            .alias('varsubtype'),
+        )
     )
 
     # Fill the variant sequence from the reference.
@@ -449,32 +488,11 @@ def add_cpx_derived(
     #
     # Query coordinates are left null: the anchors abut on the query at the outer breakpoint, so there is no query
     # region to report.
-    #
-    # Rows are grouped by chromosome while the sequences are read so the sequence cache holds one chromosome at a
-    # time, then restored to their original order.
-    with LRUSequenceCache(str(ref_fa), 1) as ref_cache:
-        df_a = (
-            df_a
-            .with_row_index('_seq_index')
-            .sort('chrom')
-            .with_columns(
-                pl.struct('chrom', 'pos', 'end')
-                .map_elements(
-                    lambda vals: ref_cache[vals['chrom']][vals['pos']:vals['end']],
-                    return_dtype=pl.String,
-                )
-                .cast(schema.VARIANT['seq'])
-                .alias('seq')
-            )
-            .sort('_seq_index')
-            .drop('_seq_index')
-            .collect()  # Must collect while the sequence cache is open
-            .lazy()
-        )
+    df_a = _add_ref_seq(df_a, ref_fa)
 
     # Aligned segments between anchors
     df_b = (
-        df_base.drop(['qry_pos', 'qry_end', 'chrom', 'qry_id'])
+        df_base.rename({'chrom': '_var_chrom'}).drop(['qry_pos', 'qry_end', 'qry_id'])
         .join(
             df_segment
             .filter(~ pl.col('is_anchor') & pl.col('is_aligned'))
@@ -488,18 +506,19 @@ def add_cpx_derived(
             (pl.col('is_rev') ^ pl.col('qry_rev')).alias('_inv_dup'),
             pl.concat_list([pl.col('align_index')]).alias('align_source')
         )
+        .with_columns(
+            # Aligned segments are dispersed duplications, inverted only on the variant's reference sequence
+            dup_subtype_expr(pl.lit(False), pl.col('_inv_dup') & (pl.col('chrom') == pl.col('_var_chrom')))
+            .cast(schema.VARIANT['varsubtype'])
+            .alias('varsubtype'),
+        )
+        .drop('_var_chrom')
     )
 
     # Complete variant tables
     df_derived = (
         pl.concat([df_a, df_b], how='diagonal')
-        .with_columns(
-            pl.when(pl.col('_inv_dup'))
-            .then(pl.lit('INVDUP'))
-            .otherwise(None)
-            .alias('varsubtype'),
-            id_nonsnv().alias('id')
-        )
+        .with_columns(id_nonsnv().alias('id'))
         .drop('var_index', '_inv_dup')
     )
 
@@ -518,7 +537,7 @@ def add_cpx_derived(
         .with_columns(
             id_nonsnv().alias('id'),
         )
-        .drop('var_index', '_inv_dup', 'qry_rev')
+        .drop('var_index', '_inv_dup', 'varsubtype', 'qry_rev')
     )
 
     collect_list['insdel'].append(

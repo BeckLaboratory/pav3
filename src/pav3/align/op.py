@@ -32,6 +32,7 @@ __all__ = [
     'arr_to_row',
     'row_to_tuples',
     'normalize_clipping',
+    'add_hard_clip',
     'op_arr_add_coords',
 ]
 
@@ -301,6 +302,36 @@ def normalize_clipping(
         op_arr = np.append(op_arr[:clip_r_i], [(H, clip_r)], axis=0)
 
     return op_arr
+
+
+def add_hard_clip(
+        op_arr: NDArray[np.int_],
+        qry_pos: int,
+        qry_end: int,
+        qry_len: int,
+        is_rev: bool,
+) -> NDArray[np.int_]:
+    """Add hard-clipping operations for query bases outside an alignment.
+
+    :param op_arr: Array of operations without clipping (n x 2, op_code/op_len columns).
+    :param qry_pos: Start of the aligned query bases (forward query orientation).
+    :param qry_end: End of the aligned query bases (forward query orientation).
+    :param qry_len: Query sequence length.
+    :param is_rev: True if the alignment is reverse complemented (operations start at the query end).
+
+    :returns: Array of operations with an H operation at either end with unaligned query bases.
+    """
+    clip_l, clip_r = (qry_len - qry_end, qry_pos) if is_rev else (qry_pos, qry_len - qry_end)
+
+    op_list = [op_arr]
+
+    if clip_l > 0:
+        op_list.insert(0, np.array([[H, clip_l]], dtype=op_arr.dtype))
+
+    if clip_r > 0:
+        op_list.append(np.array([[H, clip_r]], dtype=op_arr.dtype))
+
+    return np.concatenate(op_list, axis=0)
 
 
 def op_arr_add_coords(

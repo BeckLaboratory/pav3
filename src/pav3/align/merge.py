@@ -24,6 +24,11 @@ For each junction between two records:
    colinearly (e.g. a deletion with an unrelated or inverted insertion) and are left to the large variant caller.
 #. Accepted fills are spliced between the two cut records (``left[:cut] + fill + right[cut:]``).
 
+With more than one thread, fills are aligned in parallel before merging, each between the two source records of its
+junction. Merging then runs in query order and reuses them. A fill is aligned again only if its cut points moved because
+the record before it in the chain was already merged (a cut reaching back into the previous fill), so the result is the
+same for any number of threads.
+
 Merged records are built from the untrimmed records (trim-none), so trimming is re-run on the merged table to produce
 consistent trimmed tables. Merged records are re-scored and get new alignment indexes numbered after the highest index
 in the input table, so an alignment index identifies one record across the input (pre-merge) and merged tables. A merge
@@ -33,13 +38,9 @@ instead of the original records.
 """
 
 __all__ = [
-    'DEFAULT_MAX_GAP',
-    'DEFAULT_FLANK',
     'DEFAULT_FLANK_RETRY',
     'DEFAULT_BAND',
     'DEFAULT_CPX_LEN',
-    'DEFAULT_ZDROP',
-    'DEFAULT_ZDROP_SCORE_MODEL',
     'MERGE_TABLE_SCHEMA',
     'FILLED_LOCI_SCHEMA',
     'find_merge_pairs',
@@ -48,6 +49,8 @@ __all__ = [
     'zdrop_score',
 ]
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -56,19 +59,12 @@ import polars as pl
 import pysam
 
 from .. import const, schema
-from ..aligner import AlignMode, AlignSizeError, PAVAligner
+from ..seq import rev_compl
+from ..aligner import AlignMode, AlignResult, AlignSizeError, PAVAligner
 from . import op
-from .features import FeatureGenerator
 from .lcmodel import LCAlignModel
 from .score import ScoreModel, get_score_model
-from .tables import ALIGN_TABLE_SORT_ORDER, check_table, qry_order_expr
-
-DEFAULT_MAX_GAP: int = const.DEFAULT_ALIGN_MERGE_MAX_GAP
-"""Maximum reference or query gap between two records to merge them. Negative reference gaps (overlaps) of up to this
-size are also allowed."""
-
-DEFAULT_FLANK: int = const.DEFAULT_ALIGN_MERGE_FLANK
-"""Number of aligned bases each record is cut back from a junction before filling."""
+from .tables import add_records, finalize_records, next_align_index
 
 DEFAULT_FLANK_RETRY: int = 2
 """Number of times the flank is doubled when the fill does not start and end with a match."""
@@ -78,14 +74,6 @@ DEFAULT_BAND: int = 200
 
 DEFAULT_CPX_LEN: int = 50
 """Reject a fill with an adjacent insertion and deletion both at least this long."""
-
-DEFAULT_ZDROP: float = const.DEFAULT_ALIGN_MERGE_ZDROP
-"""Reject a fill if its score drops by more than this value (scored by the Z-drop score model) beyond the drop
-explained by the length of gaps. Same as minimap2's default for its "asm20" preset."""
-
-DEFAULT_ZDROP_SCORE_MODEL: str = const.DEFAULT_ALIGN_MERGE_ZDROP_MODEL
-"""Score model for the Z-drop test (minimap2 "asm20" preset scoring). Penalizes mismatches more than the PAV alignment
-score model (relative to matches), which separates diverged alignments from alignments through unrelated sequence."""
 
 MERGE_TABLE_SCHEMA: dict[str, pl.DataType] = {
     'qry_id': schema.ALIGN['qry_id'],
@@ -110,6 +98,7 @@ MERGE_TABLE_SCHEMA: dict[str, pl.DataType] = {
     'fill_del': pl.Int64,
     'fill_zdrop': pl.Float32,
     'seam_shift': pl.Int64,
+    'flank_up': schema.ALIGN['align_index'],
 }
 """Merge table schema. One record per candidate junction between two query-trimmed records.
 
@@ -130,6 +119,9 @@ Fields:
 * fill_eq, fill_x, fill_ins, fill_del: Matched, mismatched, inserted, and deleted bases in the fill alignment.
 * fill_zdrop: Z-drop score of the fill alignment (:func:`zdrop_score`).
 * seam_shift: Number of bases a gap at the start of the fill was shifted left across the seam (left-alignment).
+* flank_up: Alignment index of the pre-merge record upstream of the fill on the query (null if no fill was
+  attempted). This is "index_l" unless a flank retry cut back past "index_l" into the fill of the previous junction of
+  the chain, then it is the record before that fill.
 """
 
 FILLED_LOCI_SCHEMA: dict[str, pl.DataType] = {
@@ -194,10 +186,24 @@ class _WorkRecord:
         """True if this record was merged from more than one source record."""
         return len(self.src_rows) > 1
 
+    def fetch_qry(self, qry_fa: pysam.FastaFile, qa_pos: int, qa_end: int) -> str:
+        """Get query sequence in alignment orientation.
+
+        :param qry_fa: Query FASTA.
+        :param qa_pos: Start (alignment orientation).
+        :param qa_end: End (alignment orientation).
+
+        :returns: Query sequence, reverse complemented for a reverse alignment.
+        """
+        if self.is_rev:
+            return rev_compl(qry_fa.fetch(self.qry_id, self.qry_len - qa_end, self.qry_len - qa_pos))
+
+        return qry_fa.fetch(self.qry_id, qa_pos, qa_end)
+
 
 def find_merge_pairs(
         df_qry: pl.DataFrame,
-        max_gap: int = DEFAULT_MAX_GAP,
+        max_gap: int = const.DEFAULT_ALIGN_MERGE_MAX_GAP,
 ) -> pl.DataFrame:
     """Find adjacent query-trimmed records that are candidates for merging.
 
@@ -263,14 +269,14 @@ def merge_alignments(
         df_qry_fai: pl.DataFrame,
         score_model: Optional[ScoreModel | str] = None,
         lc_model: Optional[LCAlignModel] = None,
-        max_gap: int = DEFAULT_MAX_GAP,
-        flank: int = DEFAULT_FLANK,
+        max_gap: int = const.DEFAULT_ALIGN_MERGE_MAX_GAP,
+        flank: int = const.DEFAULT_ALIGN_MERGE_FLANK,
         flank_retry: int = DEFAULT_FLANK_RETRY,
         band: Optional[int] = DEFAULT_BAND,
         cpx_len: int = DEFAULT_CPX_LEN,
-        zdrop: Optional[float] = DEFAULT_ZDROP,
-        zdrop_score_model: Optional[ScoreModel | str] = DEFAULT_ZDROP_SCORE_MODEL,
-        aligner: Optional[PAVAligner] = None,
+        zdrop: Optional[float] = const.DEFAULT_ALIGN_MERGE_ZDROP,
+        zdrop_score_model: Optional[ScoreModel | str] = const.DEFAULT_ALIGN_MERGE_ZDROP_MODEL,
+        n_threads: int = 1,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Merge chains of fragmented colinear alignment records.
 
@@ -290,7 +296,7 @@ def merge_alignments(
     :param zdrop: Reject fills with a Z-drop score greater than this value (:func:`zdrop_score`). If None or 0, the
         Z-drop test is not applied.
     :param zdrop_score_model: Score model for the Z-drop test.
-    :param aligner: Aligner for fills. If None, an aligner is created with ``score_model``.
+    :param n_threads: Threads for aligning fills.
 
     :returns: A tuple of the untrimmed alignment table with merged records replacing their source records and the
         merge table (:const:`MERGE_TABLE_SCHEMA`). Merged records are re-scored, and their alignment indexes are
@@ -298,8 +304,7 @@ def merge_alignments(
     """
     score_model = get_score_model(score_model)
 
-    if aligner is None:
-        aligner = PAVAligner(score_model)
+    aligner = PAVAligner(score_model, mode=AlignMode.GLOBAL, band=band)
 
     if flank < 1:
         raise ValueError(f'Flank must be positive: {flank}')
@@ -321,11 +326,6 @@ def merge_alignments(
 
     pair_indexes = set(df_pair['index_l']) | set(df_pair['index_r'])
 
-    none_rows = {
-        row['align_index']: row
-        for row in df_none.filter(pl.col('align_index').is_in(list(pair_indexes))).iter_rows(named=True)
-    }
-
     qry_rows = {
         row['align_index']: row
         for row in (
@@ -336,6 +336,29 @@ def merge_alignments(
         )
     }
 
+    # Source records (not modified by merging)
+    src_recs = {
+        row['align_index']: _work_record(row, qry_rows[row['align_index']], qry_len[row['qry_id']])
+        for row in df_none.filter(pl.col('align_index').is_in(list(pair_indexes))).iter_rows(named=True)
+    }
+
+    del qry_rows
+
+    pair_list = list(df_pair.iter_rows(named=True))
+
+    # Align fills in parallel, largest gaps first
+    if n_threads > 1:
+        fills = _prefill(
+            [
+                (src_recs[pair['index_r']], src_recs[pair['index_l']]) if pair['is_rev']
+                else (src_recs[pair['index_l']], src_recs[pair['index_r']])
+                for pair in sorted(pair_list, key=lambda pair: -(pair['gap_qry'] + max(pair['gap_ref'], 0)))
+            ],
+            ref_fa_filename, qry_fa_filename, aligner, flank, flank_retry, zdrop_score_model, n_threads,
+        )
+    else:
+        fills = None
+
     merge_records: list[dict[str, Any]] = []
     merged_list: list[_WorkRecord] = []
 
@@ -345,20 +368,28 @@ def merge_alignments(
         cur: Optional[_WorkRecord] = None
         cur_index = None
 
-        for pair in df_pair.iter_rows(named=True):
+        for pair in pair_list:
             if cur is None or cur_index != pair['index_l']:
                 if cur is not None and cur.is_merged:
                     merged_list.append(cur)
 
-                cur = _work_record(none_rows[pair['index_l']], qry_rows[pair['index_l']], qry_len[pair['qry_id']])
+                cur = src_recs[pair['index_l']]
 
-            nxt = _work_record(none_rows[pair['index_r']], qry_rows[pair['index_r']], qry_len[pair['qry_id']])
+            nxt = src_recs[pair['index_r']]
 
             rec_a, rec_b = (nxt, cur) if pair['is_rev'] else (cur, nxt)
 
             merged, merge_rec = _merge_pair(
-                rec_a, rec_b, ref_fa, qry_fa, aligner, flank, flank_retry, band, cpx_len, zdrop, zdrop_score_model
+                rec_a, rec_b, ref_fa, qry_fa, aligner, flank, flank_retry, cpx_len, zdrop, zdrop_score_model, fills
             )
+
+            if merge_rec.get('fill_qry_pos') is not None:
+                # Upstream end of the fill on the query (a seam shift moves it upstream on forward records)
+                fill_up_pos = merge_rec['fill_qry_pos'] - (
+                    0 if pair['is_rev'] else (merge_rec.get('seam_shift') or 0)
+                )
+
+                merge_rec['flank_up'] = _flank_up(cur, fill_up_pos, pair['index_l'])
 
             merge_records.append({**pair, **merge_rec})
 
@@ -376,7 +407,7 @@ def merge_alignments(
             merged_list.append(cur)
 
     # Build merged records
-    next_index = int(df_none['align_index'].max()) + 1
+    next_index = next_align_index(df_none)
 
     merged_rows = []
     src_to_merged: dict[int, int] = {}
@@ -408,38 +439,18 @@ def merge_alignments(
         return df_none, df_merge
 
     # Merged records with features
-    feature_gen = FeatureGenerator(features=None, score_model=score_model, force_all=True)
-
-    df_merged = feature_gen(
-        pl.DataFrame(merged_rows, schema=schema.ALIGN, orient='row').with_columns(
-            pl.lit(0.0, dtype=df_none.schema[col]).alias(col)
-            for col in df_none.columns if col not in schema.ALIGN
-        ).select(df_none.columns),
-        df_qry_fai=df_qry_fai
+    df_merged = finalize_records(
+        pl.DataFrame(merged_rows, schema=schema.ALIGN, orient='row'),
+        df_qry_fai=df_qry_fai,
+        score_model=score_model,
+        lc_model=lc_model,
+        df_table=df_none,
     )
 
-    if lc_model is not None:
-        filter_loc = lc_model(df_merged, existing_score_model=score_model, df_qry_fai=df_qry_fai)
-
-        df_merged = df_merged.with_columns(
-            pl.when(pl.Series(filter_loc))
-            .then(pl.col('filter').list.concat(pl.Series(['LCALIGN'])))
-            .otherwise(pl.col('filter'))
-            .alias('filter')
-        )
-
-    df_none_merged = (
-        pl.concat([
-            df_none.filter(~pl.col('align_index').is_in(list(src_to_merged.keys()))),
-            df_merged.select(df_none.columns).cast(df_none.schema),
-        ])
-        .with_columns(qry_order_expr())
-        .sort(ALIGN_TABLE_SORT_ORDER)
+    return (
+        add_records(df_none.filter(~pl.col('align_index').is_in(list(src_to_merged.keys()))), df_merged),
+        df_merge,
     )
-
-    check_table(df_none_merged)
-
-    return df_none_merged, df_merge
 
 
 def get_filled_loci(df_merge: pl.DataFrame) -> pl.DataFrame:
@@ -474,7 +485,7 @@ def get_filled_loci(df_merge: pl.DataFrame) -> pl.DataFrame:
             ),
             'align_index',
             pl.struct(
-                pl.col('index_l').alias('up'),
+                pl.col('flank_up').alias('up'),
                 pl.col('index_r').alias('dn'),
             ).alias('flank_align_index'),
         )
@@ -482,6 +493,20 @@ def get_filled_loci(df_merge: pl.DataFrame) -> pl.DataFrame:
         .sort('chrom', 'pos', 'end', 'qry_id', 'qry_pos')
         .collect()
     )
+
+
+def _flank_up(rec: _WorkRecord, qry_pos: int, default: int) -> int:
+    """Get the pre-merge record upstream of a fill on the query.
+
+    :param rec: Query-upstream record of the junction (may be merged from several records).
+    :param qry_pos: Upstream end of the fill on the query (original query coordinates).
+    :param default: Alignment index returned if no source record starts upstream of the fill.
+
+    :returns: Alignment index of the source record of `rec` with the highest query start upstream of `qry_pos`.
+    """
+    rows = [row for row in rec.src_rows if row['qry_pos'] < qry_pos]
+
+    return max(rows, key=lambda row: row['qry_pos'])['align_index'] if rows else default
 
 
 def _work_record(row: dict[str, Any], row_qry: dict[str, Any], qry_len: int) -> _WorkRecord:
@@ -591,7 +616,56 @@ def _cut_lo(rec: _WorkRecord, lim_ref: int, lim_qa: int) -> Optional[tuple[int, 
     return None
 
 
-def _merge_pair(
+def _prefill(
+        jobs: list[tuple[_WorkRecord, _WorkRecord]],
+        ref_fa_filename: str,
+        qry_fa_filename: str,
+        aligner: PAVAligner,
+        flank: int,
+        flank_retry: int,
+        zdrop_score_model: ScoreModel,
+        n_threads: int,
+) -> dict[tuple, AlignResult | AlignSizeError]:
+    """Align fills for junctions in parallel.
+
+    Each junction is filled between its two source records with the same cuts and retries as :func:`_merge_pair`.
+    Each thread reads sequence with its own FASTA handles (pysam handles are not thread-safe), and the fill alignment
+    kernels release the Python global interpreter lock.
+
+    :param jobs: Record pairs (lower and higher reference coordinates) for each junction.
+    :param ref_fa_filename: Reference FASTA filename.
+    :param qry_fa_filename: Query FASTA filename.
+    :param aligner: Aligner (global mode).
+    :param flank: Initial flank.
+    :param flank_retry: Number of flank doublings.
+    :param zdrop_score_model: Score model for the Z-drop test.
+    :param n_threads: Number of threads.
+
+    :returns: Fill alignments by fill coordinates (see :func:`_fill_junction`).
+    """
+    fills: dict[tuple, AlignResult | AlignSizeError] = {}
+    job_iter = iter(jobs)
+    lock = threading.Lock()
+
+    def worker() -> None:
+        with pysam.FastaFile(ref_fa_filename) as ref_fa, pysam.FastaFile(qry_fa_filename) as qry_fa:
+            while True:
+                with lock:
+                    job = next(job_iter, None)
+
+                if job is None:
+                    return
+
+                _fill_junction(*job, ref_fa, qry_fa, aligner, flank, flank_retry, zdrop_score_model, fills)
+
+    with ThreadPoolExecutor(n_threads) as executor:
+        for future in [executor.submit(worker) for _ in range(n_threads)]:
+            future.result()
+
+    return fills
+
+
+def _fill_junction(
         rec_a: _WorkRecord,
         rec_b: _WorkRecord,
         ref_fa: pysam.FastaFile,
@@ -599,26 +673,29 @@ def _merge_pair(
         aligner: PAVAligner,
         flank: int,
         flank_retry: int,
-        band: Optional[int],
-        cpx_len: int,
-        zdrop: Optional[float],
         zdrop_score_model: ScoreModel,
-) -> tuple[Optional[_WorkRecord], dict[str, Any]]:
-    """Fill the gap between two records and merge them.
+        fills: Optional[dict[tuple, AlignResult | AlignSizeError]] = None,
+) -> tuple[Optional[tuple], dict[str, Any]]:
+    """Cut two records back from their junction and align the sequence between the cuts (fill).
+
+    If the fill does not start and end with a match, the flank is doubled and the fill is aligned again (up to
+    ``flank_retry`` times). The last fill is used if none starts and ends with a match.
 
     :param rec_a: Record with the lower reference coordinates.
     :param rec_b: Record with the higher reference coordinates.
     :param ref_fa: Reference FASTA.
     :param qry_fa: Query FASTA.
-    :param aligner: Aligner.
+    :param aligner: Aligner (global mode).
     :param flank: Initial flank.
     :param flank_retry: Number of flank doublings.
-    :param band: Band width.
-    :param cpx_len: Minimum insertion and deletion length of an adjacent pair to reject the fill.
-    :param zdrop: Maximum Z-drop score, or None to skip the Z-drop test.
     :param zdrop_score_model: Score model for the Z-drop test.
+    :param fills: Fill alignments (or alignment size errors) keyed by fill coordinates (chrom, reference start and end,
+        qry_id, is_rev, query start and end in alignment orientation). Fills found here are not aligned again, and new
+        fills are added. If None, fills are always aligned.
 
-    :returns: A tuple of the merged record (None if not merged) and fields for the merge table.
+    :returns: A tuple of the fill to use (cut A, cut B, fill operations, and fields for the merge table; None if no
+        fill was aligned) and fields for the merge table (status "NO_CUT" or "SIZE" if no fill was aligned, otherwise
+        no status).
     """
     merge_rec: dict[str, Any] = {'status': None}
 
@@ -644,19 +721,6 @@ def _merge_pair(
         ref_pos, ref_end = cut_a[2], cut_b[2]
         qa_pos, qa_end = cut_a[3], cut_b[3]
 
-        ref_seq = ref_fa.fetch(rec_a.chrom, ref_pos, ref_end)
-
-        if rec_a.is_rev:
-            qry_seq = _rev_compl(qry_fa.fetch(rec_a.qry_id, rec_a.qry_len - qa_end, rec_a.qry_len - qa_pos))
-        else:
-            qry_seq = qry_fa.fetch(rec_a.qry_id, qa_pos, qa_end)
-
-        if len(ref_seq) != ref_end - ref_pos or len(qry_seq) != qa_end - qa_pos:
-            raise ValueError(
-                f'Sequence length mismatch fetching fill sequences: ref={rec_a.chrom}:{ref_pos}-{ref_end}, '
-                f'qry={rec_a.qry_id} (alignment orientation {qa_pos}-{qa_end})'
-            )
-
         fields = {
             'fill_pos': ref_pos,
             'fill_end': ref_end,
@@ -665,9 +729,28 @@ def _merge_pair(
             'flank': cur_flank,
         }
 
-        try:
-            fill = aligner(qry_seq, ref_seq, mode=AlignMode.GLOBAL, band=band)
-        except AlignSizeError:
+        fill_key = (rec_a.chrom, ref_pos, ref_end, rec_a.qry_id, rec_a.is_rev, qa_pos, qa_end)
+        fill = fills.get(fill_key) if fills is not None else None
+
+        if fill is None:
+            ref_seq = ref_fa.fetch(rec_a.chrom, ref_pos, ref_end)
+            qry_seq = rec_a.fetch_qry(qry_fa, qa_pos, qa_end)
+
+            if len(ref_seq) != ref_end - ref_pos or len(qry_seq) != qa_end - qa_pos:
+                raise ValueError(
+                    f'Sequence length mismatch fetching fill sequences: ref={rec_a.chrom}:{ref_pos}-{ref_end}, '
+                    f'qry={rec_a.qry_id} (alignment orientation {qa_pos}-{qa_end})'
+                )
+
+            try:
+                fill = aligner(qry_seq, ref_seq)
+            except AlignSizeError as e:
+                fill = e
+
+            if fills is not None:
+                fills[fill_key] = fill
+
+        if isinstance(fill, AlignSizeError):
             if chosen is None:
                 merge_rec.update(fields)
                 merge_rec['status'] = 'SIZE'
@@ -691,6 +774,42 @@ def _merge_pair(
 
         if fields['seam_match']:
             break
+
+    return chosen, merge_rec
+
+
+def _merge_pair(
+        rec_a: _WorkRecord,
+        rec_b: _WorkRecord,
+        ref_fa: pysam.FastaFile,
+        qry_fa: pysam.FastaFile,
+        aligner: PAVAligner,
+        flank: int,
+        flank_retry: int,
+        cpx_len: int,
+        zdrop: Optional[float],
+        zdrop_score_model: ScoreModel,
+        fills: Optional[dict[tuple, AlignResult | AlignSizeError]] = None,
+) -> tuple[Optional[_WorkRecord], dict[str, Any]]:
+    """Fill the gap between two records and merge them.
+
+    :param rec_a: Record with the lower reference coordinates.
+    :param rec_b: Record with the higher reference coordinates.
+    :param ref_fa: Reference FASTA.
+    :param qry_fa: Query FASTA.
+    :param aligner: Aligner (global mode).
+    :param flank: Initial flank.
+    :param flank_retry: Number of flank doublings.
+    :param cpx_len: Minimum insertion and deletion length of an adjacent pair to reject the fill.
+    :param zdrop: Maximum Z-drop score, or None to skip the Z-drop test.
+    :param zdrop_score_model: Score model for the Z-drop test.
+    :param fills: Fill alignments aligned before merging (:func:`_prefill`), or None.
+
+    :returns: A tuple of the merged record (None if not merged) and fields for the merge table.
+    """
+    chosen, merge_rec = _fill_junction(
+        rec_a, rec_b, ref_fa, qry_fa, aligner, flank, flank_retry, zdrop_score_model, fills
+    )
 
     if chosen is None:
         return None, merge_rec
@@ -796,9 +915,7 @@ def _seam_shift(
         seam = ref_pos
     else:
         def fetch(start: int, end: int) -> str:
-            if rec.is_rev:
-                return _rev_compl(qry_fa.fetch(rec.qry_id, rec.qry_len - end, rec.qry_len - start)).upper()
-            return qry_fa.fetch(rec.qry_id, start, end).upper()
+            return rec.fetch_qry(qry_fa, start, end).upper()
 
         seam = qa_pos
 
@@ -932,17 +1049,6 @@ def _to_row(rec: _WorkRecord, align_index: int) -> dict[str, Any]:
 
     :returns: Alignment record (:const:`pav3.schema.ALIGN` fields).
     """
-    clip_l = rec.qa_pos
-    clip_r = rec.qry_len - rec.qa_end
-
-    op_list = [rec.op_arr]
-
-    if clip_l > 0:
-        op_list.insert(0, np.array([[op.H, clip_l]], dtype=np.int64))
-
-    if clip_r > 0:
-        op_list.append(np.array([[op.H, clip_r]], dtype=np.int64))
-
     top_row = max(rec.src_rows, key=lambda row: row.get('score', 0.0) or 0.0)
 
     if rec.is_rev:
@@ -964,19 +1070,6 @@ def _to_row(rec: _WorkRecord, align_index: int) -> dict[str, Any]:
         'mapq': max(row['mapq'] for row in rec.src_rows),
         'is_rev': rec.is_rev,
         'flags': top_row.get('flags'),
-        'align_ops': op.arr_to_row(np.concatenate(op_list)),
+        'align_ops': op.arr_to_row(op.add_hard_clip(rec.op_arr, qry_pos, qry_end, rec.qry_len, rec.is_rev)),
         'alignment_source': const.ALIGNMENT_SOURCE_MERGE,
     }
-
-
-_COMP = str.maketrans('ACGTNacgtn', 'TGCANtgcan')
-
-
-def _rev_compl(seq: str) -> str:
-    """Reverse complement a sequence.
-
-    :param seq: Sequence.
-
-    :returns: Reverse complement.
-    """
-    return seq.translate(_COMP)[::-1]

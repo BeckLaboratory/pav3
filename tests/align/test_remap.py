@@ -18,15 +18,10 @@ from pav3.align.records import check_matched_bases, check_record
 from pav3.align.tables import sam_to_align_table
 from pav3.align.trim import trim_alignments_qry
 from pav3.aligner.mmi import build_mmi
-from pav3.aligner.seed import AlignSeed
+from pav3.aligner.seed import SEED_HIT_SCHEMA, AlignSeed
+from pav3.seq import rev_compl
 
 MIN_MAPQ = 20
-
-_COMP = str.maketrans('ACGT', 'TGCA')
-
-
-def _rev_compl(seq: str) -> str:
-    return seq.translate(_COMP)[::-1]
 
 
 def _rand(rng: np.random.Generator, n: int) -> str:
@@ -69,7 +64,7 @@ class _Data:
 
         self.segments = {
             'uniq_fwd': self.chr2[50_000:50_500],
-            'uniq_rev': _rev_compl(self.chr2[70_000:70_300]),
+            'uniq_rev': rev_compl(self.chr2[70_000:70_300]),
             'novel': _rand(rng, 400),
             'short': _rand(rng, 30),
             'repeat': _mutate(element, rng, 0.02),
@@ -179,7 +174,7 @@ def test_unaligned_segments():
     })
 
     # Untrimmed records may overlap on the query: a contained record (index 7) does not split the gap after record 3,
-    # and a record overlapping record 3 (index 8) starts the gap at its end and is the upstream flank.
+    # and a record overlapping record 3 (index 8) starts the gap at its end.
     df = pl.concat([
         df,
         pl.DataFrame({'qry_id': ['q1', 'q1'], 'qry_pos': [1200, 1950], 'qry_end': [1300, 2050], 'align_index': [7, 8]}),
@@ -189,13 +184,13 @@ def test_unaligned_segments():
 
     assert df_seg.schema == pl.Schema(remap.UNALIGNED_SEGMENT_SCHEMA)
     assert df_seg.rows() == [
-        ('q1', 900, 1000, {'up': 0, 'dn': 1}),
-        ('q1', 2050, 5000, {'up': 8, 'dn': 4}),
-        ('q2', 500, 600, {'up': 5, 'dn': 6}),
+        ('q1', 900, 1000),
+        ('q1', 2050, 5000),
+        ('q2', 500, 600),
     ]
 
     # Gap of 20 bp (1080-1100) is shorter than the minimum, and query ends are not segments
-    assert remap.get_unaligned_segments(df, min_len=101).rows() == [('q1', 2050, 5000, {'up': 8, 'dn': 4})]
+    assert remap.get_unaligned_segments(df, min_len=101).rows() == [('q1', 2050, 5000)]
 
 
 def test_map_unaligned(data):
@@ -317,12 +312,12 @@ def test_map_insertions(data):
     rev_pos, rev_end = data.seg_pos['uniq_rev']
     split_pos, split_end = data.seg_pos['split']
 
-    def ins(var_id, qry_pos, qry_end, qry_rev, align_index, vartype='INS'):
+    def ins(var_id, qry_pos, qry_end, qry_rev, align_index, vartype='INS', site=('chr1', 1000)):
         seq = data.qry[qry_pos:qry_end]
         return {
-            'id': var_id, 'vartype': vartype, 'varlen': qry_end - qry_pos, 'qry_id': 'q1', 'qry_pos': qry_pos,
-            'qry_end': qry_end, 'qry_rev': qry_rev, 'align_source': [align_index],
-            'seq': _rev_compl(seq) if qry_rev else seq,  # Reference orientation
+            'id': var_id, 'vartype': vartype, 'varlen': qry_end - qry_pos, 'chrom': site[0], 'pos': site[1],
+            'qry_id': 'q1', 'qry_pos': qry_pos, 'qry_end': qry_end, 'qry_rev': qry_rev, 'align_source': [align_index],
+            'seq': rev_compl(seq) if qry_rev else seq,  # Reference orientation
         }
 
     df_ins = pl.DataFrame([
@@ -330,7 +325,10 @@ def test_map_insertions(data):
         ins('ins_fwd_dup', fwd_pos, fwd_end, False, 5),  # Same bases called on another record
         ins('ins_rev', rev_pos, rev_end, True, 1),  # Called on a reverse-complemented record
         ins('ins_split', split_pos, split_end, False, 2),
-        ins('ins_multi', *data.seg_pos['multi'], False, 3),  # Two reference copies (MAPQ 0)
+        # Two identical reference copies (chr2:30,000-30,400 and 60,000-60,400; MAPQ 0): the copy nearest the
+        # insertion site is used.
+        ins('ins_multi_a', *data.seg_pos['multi'], False, 3, site=('chr2', 30_400)),
+        ins('ins_multi_b', *data.seg_pos['multi'], False, 6, site=('chr2', 60_000)),
         ins('ins_short', fwd_pos, fwd_pos + 40, False, 0),  # Shorter than the minimum length
         ins('del', fwd_pos, fwd_pos + 1, False, 0, vartype='DEL'),
     ])
@@ -350,17 +348,27 @@ def test_map_insertions(data):
     assert (df_rec['alignment_source'] == const.ALIGNMENT_SOURCE_INS).all()
     assert sorted(df_rec['align_index'].to_list()) == list(range(start_index, start_index + df_rec.height))
 
-    assert sorted(df_status['var_id'].to_list()) == ['ins_fwd', 'ins_fwd_dup', 'ins_multi', 'ins_rev', 'ins_split']
+    assert sorted(df_status['var_id'].to_list()) == [
+        'ins_fwd', 'ins_fwd_dup', 'ins_multi_a', 'ins_multi_b', 'ins_rev', 'ins_split'
+    ]
     assert (df_status['status'] == 'MAPPED').all()
 
-    # Remapped insertion records below the minimum MAPQ are kept with the MAPQ filter
-    df_multi = df_rec.filter(pl.col('var_id') == 'ins_multi')
-    assert df_multi.height == 1
-    assert df_multi['filter'].to_list() == [['MAPQ']]
-    assert df_multi['mapq'][0] < MIN_MAPQ and df_multi['chrom'][0] == 'chr2'
-    assert df_multi['pos'][0] in (30_000, 60_000)
+    # Remapped insertion records below the minimum MAPQ are kept with the MAPQ filter. Of two equally scoring copies,
+    # the one nearest the insertion site is used, and the record keeps the primary alignment's MAPQ and flags.
+    df_multi = df_rec.filter(pl.col('var_id').str.starts_with('ins_multi')).sort('var_id')
+    assert df_multi.select('var_id', 'chrom', 'pos', 'end', 'is_rev', 'flags').rows() == [
+        ('ins_multi_a', 'chr2', 30_000, 30_400, False, 0),
+        ('ins_multi_b', 'chr2', 60_000, 60_400, False, 0),
+    ]
+    assert df_multi['filter'].to_list() == [['MAPQ'], ['MAPQ']]
+    assert (df_multi['mapq'] < MIN_MAPQ).all()
 
-    df_rec = df_rec.filter(pl.col('var_id') != 'ins_multi')
+    for row in df_multi.iter_rows(named=True):
+        check_record(row, data.df_qry_fai)
+
+    check_matched_bases(df_multi, data.ref_fa, data.qry_fa)
+
+    df_rec = df_rec.filter(~pl.col('var_id').str.starts_with('ins_multi'))
     assert (df_rec['filter'].list.len() == 0).all()
 
     rec = sorted(
@@ -394,8 +402,8 @@ def test_map_insertions_repeat(data):
     qry_pos, qry_end = data.seg_pos['repeat']
 
     df_ins = pl.DataFrame([{
-        'id': 'ins_rep', 'vartype': 'INS', 'varlen': qry_end - qry_pos, 'qry_id': 'q1', 'qry_pos': qry_pos,
-        'qry_end': qry_end, 'qry_rev': False, 'align_source': [0], 'seq': data.qry[qry_pos:qry_end],
+        'id': 'ins_rep', 'vartype': 'INS', 'varlen': qry_end - qry_pos, 'chrom': 'chr1', 'pos': 1000, 'qry_id': 'q1',
+        'qry_pos': qry_pos, 'qry_end': qry_end, 'qry_rev': False, 'align_source': [0], 'seq': data.qry[qry_pos:qry_end],
     }])
 
     df_rec, df_status = remap.map_insertions(
@@ -406,6 +414,46 @@ def test_map_insertions_repeat(data):
     assert df_rec.height == 0
     assert df_rec.columns == data.df_none.columns + list(remap.INS_LINK_SCHEMA.keys())
     assert df_status['status'].to_list() == ['SKIP_REP']
+
+
+def _site_hit(seq_index: int, pos: int, end: int, is_rev: bool, is_primary: bool, score: float = 100.0) -> dict:
+    """Hit for :func:`remap._place_near_site` (query bases 0-100)."""
+    return {
+        'seq_index': seq_index, 'chrom': 'chr1', 'pos': pos, 'end': end, 'qry_pos': 0, 'qry_end': 100,
+        'is_rev': is_rev, 'is_primary': is_primary, 'mapq': 30 if is_primary else 0, 'score': score,
+        'identity': 1.0, 'match_bp': 100, 'block_bp': 100, 'n_seed': None, 'n_seed_rep': None, 'n_ref_seed': None,
+        'n_anchor': None, 'align_ops': {'op_code': [op.EQ], 'op_len': [100]},
+    }
+
+
+def test_place_near_site():
+    """Equally scoring alternatives in the same orientation nearest the site (by alignment end) replace primaries."""
+    hit_schema = {'seq_index': pl.Int64} | {
+        col: dtype for col, dtype in SEED_HIT_SCHEMA.items() if col != 'qry_id'
+    }
+
+    site = 10_000
+
+    df_hit = pl.DataFrame([
+        _site_hit(0, 50_000, 50_100, False, True),          # Primary, far from the site
+        _site_hit(0, site - 100, site, True, False),        # Ends at the site, other orientation
+        _site_hit(0, site - 40, site + 60, False, False),   # Contains the site, ends 40 and 60 bp from it
+        _site_hit(0, site + 10, site + 110, False, False),  # Starts 10 bp from the site
+        _site_hit(0, site, site + 100, False, False, score=90.0),  # Starts at the site, lower score
+    ], schema=hit_schema, orient='row')
+
+    df_site = pl.DataFrame({'seq_index': [0], '_site_chrom': ['chr1'], '_site_pos': [site]})
+
+    df = remap._place_near_site(df_hit, df_site)
+
+    assert df.height == 1
+    row = df.row(0, named=True)
+    assert (row['pos'], row['end'], row['is_rev']) == (site + 10, site + 110, False)
+    assert (row['mapq'], row['is_primary']) == (30, True)  # Kept from the primary
+
+    # Without same-orientation alternatives, the primary is kept even if an inverted copy is at the site
+    df = remap._place_near_site(df_hit.head(2), df_site)
+    assert df.select('pos', 'is_rev').rows() == [(50_000, False)]
 
 
 def test_trim_overlapping(data):
@@ -443,3 +491,11 @@ def test_trim_overlapping(data):
     # Non-overlapping records are returned unchanged
     df = data.df_none.head(3)
     assert remap._trim_overlapping(df, data.df_qry_fai, None).equals(df)
+
+    # With a group column, only records in the same group are trimmed against each other
+    df_grp = df_ovl.with_columns(pl.Series('seq_index', [0, 1]))
+    assert remap._trim_overlapping(df_grp, data.df_qry_fai, None, group='seq_index').equals(df_grp)
+
+    df_grp = df_ovl.with_columns(pl.Series('seq_index', [0, 0]))
+    df_trim_grp = remap._trim_overlapping(df_grp, data.df_qry_fai, None, group='seq_index')
+    assert df_trim_grp.drop('seq_index').equals(df_trim)

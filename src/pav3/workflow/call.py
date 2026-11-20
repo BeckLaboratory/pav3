@@ -169,6 +169,14 @@ def _integrate_sources(
             vartype,
         )
 
+        # Tandem duplications of remapped insertions ("varsubtype" and "dup")
+        if sourcetype_vartype == 'intra_insdel' and 'ins_td' in input:
+            df = pav3.call.td.apply_td(df, pl.scan_parquet(input['ins_td']))
+
+        # Subtypes of insertions with duplicated regions (from the regions, so they match the derived duplications)
+        if is_insdel:
+            df = pav3.call.integrate.set_ins_dup_subtype(df)
+
         # Apply variant length filters
         if is_inv:
             df = (

@@ -42,11 +42,14 @@ __all__ = [
     'UNALIGNED_SEGMENT_SCHEMA',
     'REMAP_STATUS_SCHEMA',
     'INS_LINK_SCHEMA',
+    'INS_LINK_KEY',
+    'ins_link_key_exprs',
     'get_remap_seed',
     'get_unaligned_segments',
     'map_seqs',
     'map_unaligned',
     'map_insertions',
+    'status_summary',
 ]
 
 from pathlib import Path
@@ -57,13 +60,13 @@ import polars as pl
 import pysam
 
 from .. import const, schema
+from ..seq import rev_compl
 from ..aligner.seed import AlignSeed, MinimizerOcc
 from . import op
-from .features import FeatureGenerator
 from .lcmodel import LCAlignModel
 from .records import check_record
 from .score import ScoreModel, get_score_model
-from .tables import ALIGN_TABLE_SORT_ORDER, check_table, qry_order_expr
+from .tables import add_records, finalize_records, next_align_index, qry_order_expr
 from .trim import trim_alignments_qry
 
 REMAP_PRESET: str = 'asm20'
@@ -77,13 +80,10 @@ UNALIGNED_SEGMENT_SCHEMA: dict[str, pl.DataType] = {
     'qry_id': schema.ALIGN['qry_id'],
     'qry_pos': schema.ALIGN['qry_pos'],
     'qry_end': schema.ALIGN['qry_end'],
-    'flank_align_index': pl.Struct({'up': schema.ALIGN['align_index'], 'dn': schema.ALIGN['align_index']}),
 }
 """Unaligned query segments between alignment records (:func:`get_unaligned_segments`).
 
 * qry_id, qry_pos, qry_end: Unaligned query bases (forward query orientation).
-* flank_align_index: Alignment indexes of the records before ("up", lower query coordinates) and after ("dn") the
-  segment on the query.
 """
 
 REMAP_STATUS_SCHEMA: dict[str, pl.DataType] = {
@@ -106,6 +106,10 @@ REMAP_STATUS_SCHEMA: dict[str, pl.DataType] = {
 * n_record: Primary and supplementary alignments (records added for unaligned segments).
 """
 
+SITE_ALT_QRY_PROP: float = 0.9
+"""An alternative alignment replacing a primary or supplementary alignment near a site must cover at least this
+proportion of its query bases (:func:`map_seqs`)."""
+
 INS_LINK_SCHEMA: dict[str, pl.DataType] = {
     'var_id': schema.VARIANT['id'],
     'var_align_index': schema.ALIGN['align_index'],
@@ -123,6 +127,9 @@ versioned when variant calls are integrated.
 * var_qry_pos, var_qry_end: Query coordinates of the inserted bases (forward query orientation).
 """
 
+INS_LINK_KEY: tuple[str, ...] = ('var_align_index', 'var_qry_pos', 'var_qry_end')
+"""Columns of :const:`INS_LINK_SCHEMA` identifying an intra-alignment variant (see :func:`ins_link_key_exprs`)."""
+
 _STATUS_MAPPED = 'MAPPED'
 _STATUS_NO_HIT = 'NO_HIT'
 _STATUS_SKIP_SEED = 'SKIP_SEED'
@@ -134,10 +141,22 @@ _FLAG_REV = 0x10
 _FLAG_SUPPL = 0x800
 
 
+def ins_link_key_exprs() -> list[pl.Expr]:
+    """Get expressions for the :const:`INS_LINK_KEY` columns of an intra-alignment variant table.
+
+    :returns: Expressions for "var_align_index", "var_qry_pos", and "var_qry_end" from the "align_source", "qry_pos",
+        and "qry_end" columns of an intra-alignment variant table.
+    """
+    return [
+        pl.col('align_source').list.first().cast(INS_LINK_SCHEMA['var_align_index']).alias('var_align_index'),
+        pl.col('qry_pos').cast(INS_LINK_SCHEMA['var_qry_pos']).alias('var_qry_pos'),
+        pl.col('qry_end').cast(INS_LINK_SCHEMA['var_qry_end']).alias('var_qry_end'),
+    ]
+
+
 def get_remap_seed(
         mmi_filename: str | Path,
         occ: Optional[MinimizerOcc | str | Path],
-        ref_fa_filename: Optional[str | Path] = None,
         score_model: Optional[ScoreModel | str] = None,
         n_threads: int = 1,
 ) -> AlignSeed:
@@ -145,7 +164,6 @@ def get_remap_seed(
 
     :param mmi_filename: Reference minimap2 index.
     :param occ: Minimizer occurrence table or its filename, or None to build it from the index.
-    :param ref_fa_filename: Reference FASTA (avoids loading the index to read reference sequence).
     :param score_model: Alignment score model.
     :param n_threads: Threads for loading the index.
 
@@ -157,7 +175,6 @@ def get_remap_seed(
         score_model=score_model,
         preset=REMAP_PRESET,
         map_opt=REMAP_MAP_OPT,
-        ref_fa_filename=ref_fa_filename,
         n_threads=n_threads,
     )
 
@@ -170,7 +187,7 @@ def get_unaligned_segments(
 
     Segments are query bases outside every record, including filtered records. Only segments between two records are
     reported (not the ends of query sequences). Records may overlap on the query (untrimmed tables): a segment starts at
-    the furthest query end of the records before it, and its upstream flank is the record reaching that end.
+    the furthest query end of the records before it.
 
     :param df_align: Alignment table.
     :param min_len: Minimum segment length.
@@ -179,21 +196,11 @@ def get_unaligned_segments(
     """
     return (
         df_align.lazy()
-        .select('qry_id', 'qry_pos', 'qry_end', 'align_index')
-        .sort('qry_id', 'qry_pos', 'qry_end', 'align_index')
+        .select('qry_id', 'qry_pos', 'qry_end')
+        .sort('qry_id', 'qry_pos', 'qry_end')
         .with_columns(
             pl.col('qry_end').cum_max().over('qry_id').alias('_end_max'),
-        )
-        .with_columns(
-            # Record reaching the furthest query end so far
-            pl.when(pl.col('qry_end') == pl.col('_end_max'))
-            .then(pl.col('align_index'))
-            .otherwise(None)
-            .forward_fill()
-            .over('qry_id')
-            .alias('_index_up'),
             pl.col('qry_pos').shift(-1).over('qry_id').alias('_pos_dn'),
-            pl.col('align_index').shift(-1).over('qry_id').alias('_index_dn'),
         )
         .filter(
             pl.col('_pos_dn').is_not_null(),
@@ -203,10 +210,6 @@ def get_unaligned_segments(
             pl.col('qry_id'),
             pl.col('_end_max').alias('qry_pos'),
             pl.col('_pos_dn').alias('qry_end'),
-            pl.struct(
-                pl.col('_index_up').alias('up'),
-                pl.col('_index_dn').alias('dn'),
-            ).alias('flank_align_index'),
         )
         .collect()
         .cast(UNALIGNED_SEGMENT_SCHEMA)
@@ -218,16 +221,29 @@ def map_seqs(
         align_seed: AlignSeed,
         max_len: int = const.DEFAULT_REMAP_MAX_LEN,
         max_rep_prop: float = const.DEFAULT_REMAP_MAX_REP_PROP,
+        site: Optional[Iterable[tuple[str, int]]] = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Map sequences that are likely to have a good alignment.
+
+    minimap2 chooses arbitrarily among alignments with equal scores, for example among the copies of a tandem repeat
+    array. When `site` is given, each primary or supplementary alignment is replaced by the alignment nearest the site
+    among its secondary alignments in the same orientation that score at least as well and cover at least
+    :const:`SITE_ALT_QRY_PROP` of its query bases. The replacement keeps the MAPQ and primary flag of the alignment it
+    replaces (MAPQ is low because the alternatives score as well). Alternatives in the other orientation are not used:
+    equal scores do not show which orientation is right, and orientation decides whether a copy is inverted.
 
     :param seqs: Sequences to map. The returned tables identify sequences by their index in this iterable.
     :param align_seed: Seed object (see :func:`get_remap_seed`).
     :param max_len: Do not map sequences longer than this.
     :param max_rep_prop: Do not map sequences if this proportion of minimizers or more is repetitive.
+    :param site: Reference location of each sequence as (chrom, pos), in the same order as `seqs`, or None to keep the
+        alignments minimap2 chooses. Distance to the site is the distance from the site to the nearest alignment end,
+        so among the copies in a tandem repeat array, a copy ending or starting at the site is nearer than a copy
+        containing it. Alignments on other reference sequences are never nearer.
 
     :returns: A tuple of the primary and supplementary alignments (:const:`pav3.aligner.seed.SEED_HIT_SCHEMA` with
-        "qry_id" replaced by "seq_index") and the mapping status of each sequence (:const:`REMAP_STATUS_SCHEMA`).
+        "qry_id" replaced by "seq_index"; seed and anchor counts are null) and the mapping status of each sequence
+        (:const:`REMAP_STATUS_SCHEMA`).
     """
     seqs = list(seqs)
 
@@ -251,11 +267,21 @@ def map_seqs(
     map_index = df_status.filter(pl.col('status').is_null())['seq_index'].to_list()
 
     df_hit = (
-        align_seed.map([(str(seq_index), seqs[seq_index]) for seq_index in map_index])
-        .filter('is_primary')
+        align_seed.map([(str(seq_index), seqs[seq_index]) for seq_index in map_index], seed_stats=False)
         .with_columns(pl.col('qry_id').cast(pl.Int64).alias('seq_index'))
         .select('seq_index', pl.exclude('qry_id', 'seq_index'))
     )
+
+    if site is not None:
+        df_hit = _place_near_site(
+            df_hit,
+            pl.DataFrame(
+                list(site), schema={'_site_chrom': schema.ALIGN['chrom'], '_site_pos': schema.ALIGN['pos']},
+                orient='row',
+            ).with_row_index('seq_index').cast({'seq_index': pl.Int64}),
+        )
+    else:
+        df_hit = df_hit.filter('is_primary')
 
     df_status = (
         df_status
@@ -273,6 +299,77 @@ def map_seqs(
     )
 
     return df_hit, df_status
+
+
+def _place_near_site(
+        df_hit: pl.DataFrame,
+        df_site: pl.DataFrame,
+) -> pl.DataFrame:
+    """Replace primary and supplementary alignments with equally scoring alternatives nearest a site.
+
+    :param df_hit: All alignments, including secondary alignments ("seq_index" and
+        :const:`pav3.aligner.seed.SEED_HIT_SCHEMA` without "qry_id").
+    :param df_site: Site of each sequence ("seq_index", "_site_chrom", "_site_pos").
+
+    :returns: Primary and supplementary alignments, some replaced by a secondary alignment (see :func:`map_seqs`).
+    """
+    col_list = df_hit.columns
+    keep_cols = ['seq_index', 'mapq', 'is_primary']  # Kept from the replaced alignment
+
+    df_hit = (
+        df_hit
+        .with_row_index('_hit_index')
+        .join(df_site, on='seq_index', how='left')
+        .with_columns(
+            pl.when(pl.col('chrom') == pl.col('_site_chrom'))
+            .then(pl.min_horizontal(
+                (pl.col('pos') - pl.col('_site_pos')).abs(), (pl.col('end') - pl.col('_site_pos')).abs()
+            ))
+            .otherwise(None)
+            .alias('_site_dist'),
+        )
+    )
+
+    df_alt = (
+        df_hit.filter('is_primary')
+        .select('_hit_index', 'seq_index', 'qry_pos', 'qry_end', 'score', 'is_rev')
+        .join(
+            df_hit.select(pl.exclude('mapq')),
+            on='seq_index', suffix='_alt',
+        )
+        .filter(
+            (pl.col('_hit_index') == pl.col('_hit_index_alt'))
+            | (
+                ~pl.col('is_primary')
+                & (pl.col('is_rev_alt') == pl.col('is_rev'))
+                & (pl.col('score_alt') >= pl.col('score'))
+                & (
+                    pl.min_horizontal('qry_end', 'qry_end_alt') - pl.max_horizontal('qry_pos', 'qry_pos_alt')
+                    >= SITE_ALT_QRY_PROP * (pl.col('qry_end') - pl.col('qry_pos'))
+                )
+            )
+        )
+        .sort(
+            '_hit_index', pl.col('_site_dist').fill_null(np.iinfo(np.int64).max),
+            pl.col('_hit_index') != pl.col('_hit_index_alt'), '_hit_index_alt',
+        )
+        .group_by('_hit_index', maintain_order=True)
+        .first()
+    )
+
+    return (
+        df_hit.filter('is_primary')
+        .select('_hit_index', *keep_cols)
+        .join(
+            df_alt.select(
+                '_hit_index',
+                *[pl.col(f'{col}_alt' if col in {'qry_pos', 'qry_end', 'score', 'is_rev'} else col).alias(col)
+                  for col in col_list if col not in keep_cols],
+            ),
+            on='_hit_index', how='left', maintain_order='left',
+        )
+        .select(col_list)
+    )
 
 
 def map_unaligned(
@@ -320,7 +417,6 @@ def map_unaligned(
         (:const:`UNALIGNED_SEGMENT_SCHEMA` and the :const:`REMAP_STATUS_SCHEMA` columns except "seq_index").
     """
     score_model = get_score_model(score_model)
-    df_qry_fai = _fai(df_qry_fai)
 
     df_seg = get_unaligned_segments(df_none, min_len=min_len)
 
@@ -362,13 +458,13 @@ def map_unaligned(
         lc_model=lc_model,
         min_mapq=min_mapq,
         alignment_source=const.ALIGNMENT_SOURCE_UNALIGNED,
-        start_index=int(df_none['align_index'].max()) + 1 if df_none.height > 0 else 0,
+        start_index=next_align_index(df_none),
     )
 
     if df_new.height == 0:
         return df_none, df_seg
 
-    return _add_records(df_none, df_new.drop('seq_index')), df_seg
+    return add_records(df_none, df_new), df_seg
 
 
 def map_insertions(
@@ -391,12 +487,16 @@ def map_insertions(
     insertion are query-trimmed against each other, never against records from other insertions (insertions called on
     redundant alignment records may share query bases).
 
+    Among equally scoring alignments of the same inserted bases, the one nearest the insertion site is used
+    (:func:`map_seqs`), so an insertion copying an adjacent unit of a tandem repeat array maps next to the site rather
+    than to an arbitrary copy in the array.
+
     Records have "alignment_source" :const:`pav3.const.ALIGNMENT_SOURCE_INS`, alignment indexes numbered from
     `start_index`, and columns linking them to the insertion (:const:`INS_LINK_SCHEMA`).
 
     :param df_ins: Intra-alignment variant table with insertions (other variant types and insertions shorter than
-        `min_len` are ignored). Requires columns "id", "vartype", "varlen", "qry_id", "qry_pos", "qry_end", "qry_rev",
-        "align_source", and "seq".
+        `min_len` are ignored). Requires columns "id", "vartype", "varlen", "chrom", "pos", "qry_id", "qry_pos",
+        "qry_end", "qry_rev", "align_source", and "seq".
     :param df_qry_fai: Query sequence lengths ("qry_id" and "len").
     :param align_seed: Seed object (see :func:`get_remap_seed`).
     :param start_index: First alignment index for records (one more than the highest index in the alignment tables).
@@ -414,7 +514,6 @@ def map_insertions(
         :const:`REMAP_STATUS_SCHEMA` columns except "seq_index").
     """
     score_model = get_score_model(score_model)
-    df_qry_fai = _fai(df_qry_fai)
 
     df_ins = (
         df_ins.lazy()
@@ -424,12 +523,12 @@ def map_insertions(
         )
         .select(
             pl.col('id').alias('var_id'),
-            pl.col('align_source').list.first().alias('var_align_index'),
+            *ins_link_key_exprs(),
             pl.col('qry_id'),
-            pl.col('qry_pos').alias('var_qry_pos'),
-            pl.col('qry_end').alias('var_qry_end'),
             'qry_rev',
             'seq',
+            'chrom',
+            'pos',
         )
         .sort('qry_id', 'var_qry_pos', 'var_align_index')
         .collect()
@@ -437,12 +536,13 @@ def map_insertions(
 
     df_hit, df_status = map_seqs(
         (
-            _rev_compl(seq) if qry_rev else seq
+            rev_compl(seq) if qry_rev else seq
             for seq, qry_rev in df_ins.select('seq', 'qry_rev').iter_rows()
         ),
         align_seed,
         max_len=max_len,
         max_rep_prop=max_rep_prop,
+        site=df_ins.select('chrom', 'pos').iter_rows(),
     )
 
     df_link = df_ins.select(*INS_LINK_SCHEMA.keys()).cast(INS_LINK_SCHEMA)
@@ -471,29 +571,8 @@ def map_insertions(
     rec_cols = [col for col in df_rec.columns if col != 'seq_index']
 
     if df_rec.height > 0:
-        # Query-trim per insertion: a temporary query ID per insertion keeps records from different insertions apart
-        df_rec = df_rec.with_columns(
-            (pl.col('qry_id') + pl.lit('\t') + pl.col('seq_index').cast(pl.String)).alias('_qry_id_ins'),
-        )
-
-        df_fai_ins = (
-            df_rec
-            .select('_qry_id_ins', 'qry_id').unique()
-            .join(df_qry_fai, on='qry_id', how='left')
-            .select(pl.col('_qry_id_ins').alias('qry_id'), 'len')
-        )
-
-        df_trim = _trim_overlapping(
-            df_rec.select(
-                pl.exclude('qry_id', '_qry_id_ins'), pl.col('_qry_id_ins').alias('qry_id')
-            ),
-            df_fai_ins,
-            score_model
-        )
-
         df_rec = (
-            df_trim
-            .with_columns(pl.col('qry_id').str.split('\t').list.first().alias('qry_id'))
+            _trim_overlapping(df_rec, df_qry_fai, score_model, group='seq_index')
             .join(df_link.with_row_index('seq_index').cast({'seq_index': pl.Int64}), on='seq_index', how='left')
             .with_columns(qry_order_expr())
             .sort('qry_id', 'qry_pos', 'qry_end', 'align_index')
@@ -506,6 +585,24 @@ def map_insertions(
         )
 
     return df_rec, df_ins_status
+
+
+def status_summary(df_status: pl.DataFrame) -> str:
+    """Summarize mapping status for a log message.
+
+    :param df_status: Mapping status ("status", "qry_len", and "n_record"; :func:`map_unaligned` or
+        :func:`map_insertions`).
+
+    :returns: Count, bases, and records per status, e.g. "MAPPED=10 (1,500 bp, 12 records), SKIP_REP=2 (...)".
+    """
+    return ', '.join(
+        f'{status}={n:,d} ({bp:,d} bp, {n_record:,d} records)' for status, n, bp, n_record in (
+            df_status.group_by('status')
+            .agg(pl.len(), pl.col('qry_len').sum(), pl.col('n_record').sum())
+            .sort('status')
+            .rows()
+        )
+    )
 
 
 def _hits_to_records(
@@ -557,15 +654,6 @@ def _hits_to_records(
         qry_end = seg_pos + hit['qry_end']
 
         is_rev = hit['is_rev']
-        clip_l, clip_r = (contig_len - qry_end, qry_pos) if is_rev else (qry_pos, contig_len - qry_end)
-
-        op_list = [op_arr]
-
-        if clip_l > 0:
-            op_list.insert(0, np.array([[op.H, clip_l]], dtype=op_arr.dtype))
-
-        if clip_r > 0:
-            op_list.append(np.array([[op.H, clip_r]], dtype=op_arr.dtype))
 
         flags = (_FLAG_REV if is_rev else 0) | (_FLAG_SUPPL if seq_index in seen else 0)
         seen.add(seq_index)
@@ -584,50 +672,27 @@ def _hits_to_records(
             'mapq': hit['mapq'],
             'is_rev': is_rev,
             'flags': flags,
-            'align_ops': op.arr_to_row(np.concatenate(op_list)),
+            'align_ops': op.arr_to_row(op.add_hard_clip(op_arr, qry_pos, qry_end, contig_len, is_rev)),
             'alignment_source': alignment_source,
             'seq_index': seq_index,
         })
 
-    df = pl.DataFrame(rows, schema=schema.ALIGN | {'seq_index': pl.Int64}, orient='row')
-
-    # Columns and features of the target table
-    if df_table is not None:
-        cols = list(df_table.columns)
-        table_schema = {col: dtype for col, dtype in df_table.schema.items() if col in cols}
-    else:
-        cols = list(schema.ALIGN.keys()) + list(FeatureGenerator.get_feature_list(None))
-        table_schema = {}
-
-    if 'alignment_source' not in cols:
-        cols.insert(cols.index('align_ops') + 1 if 'align_ops' in cols else len(cols), 'alignment_source')
-
-    feature_cols = [col for col in cols if col not in schema.ALIGN]
-
-    df = FeatureGenerator(features=feature_cols or None, score_model=score_model, force_all=True)(
-        df, df_qry_fai=df_qry_fai
+    df = finalize_records(
+        pl.DataFrame(rows, schema=schema.ALIGN | {'seq_index': pl.Int64}, orient='row'),
+        df_qry_fai=df_qry_fai,
+        score_model=score_model,
+        lc_model=lc_model,
+        df_table=df_table,
     )
-
-    if lc_model is not None and df.height > 0:
-        filter_loc = lc_model(df, existing_score_model=score_model, df_qry_fai=df_qry_fai)
-
-        df = df.with_columns(
-            pl.when(pl.Series(filter_loc))
-            .then(pl.col('filter').list.concat(pl.Series(['LCALIGN'])))
-            .otherwise(pl.col('filter'))
-            .alias('filter')
-        )
 
     df = (
         df
         .sort('qry_id', 'qry_pos', 'qry_end', 'seq_index')
         .with_columns(
-            (pl.int_range(pl.len(), dtype=pl.Int64) + start_index).cast(schema.ALIGN['align_index'])
+            (pl.int_range(pl.len(), dtype=pl.Int64) + start_index).cast(df.schema['align_index'])
             .alias('align_index'),
         )
         .with_columns(qry_order_expr())
-        .select(*cols, 'seq_index')
-        .cast(table_schema)
     )
 
     for row in df.iter_rows(named=True):
@@ -640,6 +705,7 @@ def _trim_overlapping(
         df: pl.DataFrame,
         df_qry_fai: pl.DataFrame,
         score_model: ScoreModel,
+        group: Optional[str] = None,
 ) -> pl.DataFrame:
     """Query-trim records that overlap other records on the same query sequence.
 
@@ -649,78 +715,37 @@ def _trim_overlapping(
     :param df: Alignment records.
     :param df_qry_fai: Query sequence lengths.
     :param score_model: Alignment score model.
+    :param group: Trim only records with the same value in this column against each other (e.g. records of the same
+        remapped insertion), or None to trim all records on a query sequence together.
 
     :returns: Query-trimmed records with the same columns, in the order of `df` (records removed by trimming are
         dropped).
     """
-    qry_overlap = (
+    keys = ['qry_id'] if group is None else ['qry_id', group]
+
+    df_overlap_keys = (
         df
-        .sort('qry_id', 'qry_pos', 'qry_end')
+        .sort(*keys, 'qry_pos', 'qry_end')
         .filter(
-            (pl.col('qry_pos') < pl.col('qry_end').cum_max().shift(1).over('qry_id'))
+            (pl.col('qry_pos') < pl.col('qry_end').cum_max().shift(1).over(keys))
         )
-        .select('qry_id').unique()
+        .select(keys).unique()
     )
 
-    if qry_overlap.height == 0:
+    if df_overlap_keys.height == 0:
         return df
 
-    is_overlap = pl.col('qry_id').is_in(qry_overlap['qry_id'].implode())
+    df_overlap = df.join(df_overlap_keys, on=keys, how='semi')
 
-    df_trim = trim_alignments_qry(
-        df=df.filter(is_overlap),
-        df_qry_fai=df_qry_fai.filter(is_overlap),
-        score_model=score_model,
-    )
+    df_trim = pl.concat([
+        trim_alignments_qry(df=df_group, df_qry_fai=df_qry_fai, score_model=score_model)
+        .select(df.columns).cast(df.schema)
+        for df_group in ([df_overlap] if group is None else df_overlap.partition_by(group))
+    ])
 
     return (
-        pl.concat([df.filter(~is_overlap), df_trim.select(df.columns).cast(df.schema)])
+        pl.concat([df.join(df_overlap_keys, on=keys, how='anti'), df_trim])
         .join(df.select('align_index').with_row_index('_order'), on='align_index', how='left')
         .sort('_order')
         .drop('_order')
     )
-
-
-def _add_records(df: pl.DataFrame, df_new: pl.DataFrame) -> pl.DataFrame:
-    """Add records to an alignment table, update query order, and sort.
-
-    :param df: Alignment table.
-    :param df_new: Records to add.
-
-    :returns: Alignment table with the new records.
-    """
-    df = (
-        pl.concat([df, df_new.select(df.columns).cast(df.schema)])
-        .with_columns(qry_order_expr())
-        .sort(ALIGN_TABLE_SORT_ORDER)
-    )
-
-    check_table(df)
-
-    return df
-
-
-def _fai(df_qry_fai: pl.DataFrame) -> pl.DataFrame:
-    """Get a query FAI table with "qry_id" and "len" columns.
-
-    :param df_qry_fai: Query FAI table ("qry_id" or "chrom", and "len").
-
-    :returns: Query FAI table.
-    """
-    if 'chrom' in df_qry_fai.columns and 'qry_id' not in df_qry_fai.columns:
-        df_qry_fai = df_qry_fai.rename({'chrom': 'qry_id'})
-
-    return df_qry_fai.select('qry_id', 'len')
-
-
-_COMP = str.maketrans('ACGTNacgtn', 'TGCANtgcan')
-
-
-def _rev_compl(seq: str) -> str:
-    """Reverse complement a sequence.
-
-    :param seq: Sequence.
-
-    :returns: Reverse complement.
-    """
-    return seq.translate(_COMP)[::-1]

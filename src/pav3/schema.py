@@ -94,6 +94,7 @@ VARIANT: dict[str, PolarsDataType] = {
             'pos': pl.Int64,
             'end': pl.Int64,
             'is_rev': pl.Boolean,
+            'is_tandem': pl.Boolean,
         })
     ),
     'seg_n': pl.Int32,
@@ -158,7 +159,10 @@ Fields:
     * id: Variant ID. Must be unique in the final variant table, intermediate tables may have duplicate IDs before
         variant integration resolves them.
     * vartype: Variant type, uppercase. Should be one of "SNV", "INS", "DEL", "INV", "CPX".
-    * varsubtype: Variant subtype, uppercase. "TD" indicates a tandem duplication.
+    * varsubtype: Variant subtype, uppercase. For duplications, and insertions carrying one, the duplication subtype,
+        which is also the ID of the duplication's symbolic ALT allele in the VCF: "DUP" (dispersed), "DUP:TANDEM",
+        "DUP:INV" (dispersed and inverted), or "DUP:TANDEM:INV" (see `pav3.const.DUP_SUBTYPES`). For complex variants,
+        the reference trace.
     * varlen: Length of the variant. Must be defined for all but SNV variants, which are 1 bp by definition.
     * ref: Reference base for SNVs.
     * alt: Alternate base for SNVs.

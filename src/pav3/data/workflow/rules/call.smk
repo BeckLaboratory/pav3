@@ -33,7 +33,7 @@ def call_ins_remap_files(
         wildcards: dict[str, str]
 ) -> dict[str, str]:
     """
-    Get the remapped insertion table if insertions are remapped.
+    Get the tandem duplication annotations of remapped insertions if insertions are remapped.
 
     Args:
         wildcards: Rule wildcards.
@@ -45,7 +45,7 @@ def call_ins_remap_files(
         return {}
 
     return {
-        'ins_remapped': f'results/{wildcards["asm_name"]}/align/{wildcards["hap"]}/ins_remapped.parquet',
+        'ins_td': f'temp/{wildcards["asm_name"]}/call_hap/intra_ins_td_{wildcards["hap"]}.parquet',
     }
 
 
@@ -451,6 +451,7 @@ rule call_ins_remap:
         ref_mmi_occ='data/ref/ref.mmi.occ.npz',
     output:
         pq='results/{asm_name}/align/{hap}/ins_remapped.parquet',
+        pq_td=temp('temp/{asm_name}/call_hap/intra_ins_td_{hap}.parquet'),
     threads: 1
     run:
         with pav3.workflow.perf.perf_log(rule, wildcards, PAV_CONFIG, ASM_TABLE):
@@ -467,21 +468,19 @@ rule call_ins_remap:
             # Remapped records take the columns of the alignment tables and are numbered after their highest index
             df_align_none = pl.scan_parquet(input.align_none)
 
-            max_index = df_align_none.select(pl.col('align_index').max()).collect().item()
-            start_index = max_index + 1 if max_index is not None else 0
-
             align_seed = pav3.align.remap.get_remap_seed(
                 input.ref_mmi, input.ref_mmi_occ,
-                ref_fa_filename=ref_fa_filename,
                 score_model=score_model,
                 n_threads=threads,
             )
 
+            df_insdel = pl.scan_parquet(input.intra_insdel)
+
             df_remap, df_status = pav3.align.remap.map_insertions(
-                df_ins=pl.scan_parquet(input.intra_insdel),
+                df_ins=df_insdel,
                 df_qry_fai=df_qry_fai,
                 align_seed=align_seed,
-                start_index=start_index,
+                start_index=pav3.align.tables.next_align_index(df_align_none),
                 df_table=df_align_none.head(0).collect(),
                 score_model=score_model,
                 lc_model=lc_model,
@@ -493,14 +492,7 @@ rule call_ins_remap:
 
             print(
                 f'Insertions mapped ({wildcards.asm_name}-{wildcards.hap}): '
-                + ', '.join(
-                    f'{status}={n:,d} ({bp:,d} bp, {n_record:,d} records)' for status, n, bp, n_record in (
-                        df_status.group_by('status')
-                        .agg(pl.len(), pl.col('qry_len').sum(), pl.col('n_record').sum())
-                        .sort('status')
-                        .rows()
-                    )
-                ),
+                + pav3.align.remap.status_summary(df_status),
                 flush=True
             )
 
@@ -511,6 +503,23 @@ rule call_ins_remap:
                     raise ValueError(f'Failed to check matched bases in remapped insertions: {wildcards.asm_name}-{wildcards.hap}: {e}') from e
 
             df_remap.write_parquet(output.pq)
+
+            # Tandem duplications (annotated on the insertions at integration)
+            df_td = pav3.call.td.annotate_td(
+                df_insdel, df_remap, score_model=score_model, ref_fa_filename=ref_fa_filename
+            )
+
+            print(
+                f'Remapped insertion TD tests ({wildcards.asm_name}-{wildcards.hap}): '
+                + ', '.join(
+                    f'{status}={n:,d}' for status, n in (
+                        df_td.group_by('td_status').agg(pl.len()).sort('td_status').rows()
+                    )
+                ),
+                flush=True
+            )
+
+            df_td.write_parquet(output.pq_td)
 
 
 # Call alignment-truncating SVs.

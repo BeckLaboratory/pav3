@@ -57,6 +57,8 @@ __all__ = [
 ]
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
@@ -404,7 +406,8 @@ class AlignSeed:
     loaded when it is first needed (:meth:`map` or :meth:`map_local`), so seed and repeat summaries
     (:meth:`seeds`, :meth:`summary`) do not need memory for the full index (about 10 GB for a human reference).
 
-    mappy holds the Python global interpreter lock while mapping, so use processes, not threads, to map in parallel.
+    Queries are mapped in parallel threads (:attr:`n_threads`); mappy releases the Python global interpreter lock while
+    it maps.
 
     :param mmi_filename: minimap2 index of the reference (one part, with sequences, not homopolymer-compressed).
     :param occ: Minimizer occurrence table (:class:`MinimizerOcc`), a filename of a saved table, or None to build one
@@ -419,7 +422,7 @@ class AlignSeed:
     :param local_w: Minimizer window size of local window indexes.
     :param ref_fa_filename: Reference FASTA (indexed) for local windows and anchors. If None, reference sequence is
         read from the minimap2 index, which loads the index.
-    :param n_threads: Threads for loading the mappy index.
+    :param n_threads: Threads for loading the mappy index and for mapping (:meth:`map` and :meth:`map_local`).
     """
 
     def __init__(
@@ -465,10 +468,11 @@ class AlignSeed:
         self.local_k: int = local_k
         self.local_w: int = local_w
         self.ref_fa_filename: Optional[str] = str(ref_fa_filename) if ref_fa_filename is not None else None
-        self.n_threads: int = n_threads
+        self.n_threads: int = max(1, n_threads)
 
         self._aligner = None
         self._ref_fa = None
+        self._ref_fa_lock = threading.Lock()  # pysam handles are not thread-safe
 
     @property
     def k(self) -> int:
@@ -487,7 +491,7 @@ class AlignSeed:
             import mappy
 
             aligner = mappy.Aligner(
-                self.mmi_filename, preset=self.preset, n_threads=max(1, self.n_threads),
+                self.mmi_filename, preset=self.preset, n_threads=self.n_threads,
                 extra_flags=_MM_F_EQX, **self.map_opt
             )
 
@@ -549,6 +553,7 @@ class AlignSeed:
     def map(
             self,
             seqs: Iterable[tuple[str, str]] | Mapping[str, str] | pl.DataFrame | str,
+            seed_stats: bool = True,
     ) -> pl.DataFrame:
         """Map queries to the whole reference.
 
@@ -561,18 +566,13 @@ class AlignSeed:
 
         :param seqs: Queries as (qry_id, seq) pairs, a mapping of qry_id to seq, a table with "qry_id" and "seq"
             columns, or one sequence (qry_id is None).
+        :param seed_stats: Count query minimizers ("n_seed", "n_seed_rep") and reference anchors ("n_ref_seed",
+            "n_anchor") for each hit. If False, these columns are null, and queries are not sketched and hit reference
+            sequence is not read.
 
-        :returns: Hit table (:const:`SEED_HIT_SCHEMA`).
+        :returns: Hit table (:const:`SEED_HIT_SCHEMA`), hits in query order.
         """
-        rows = []
-
-        for qry_id, seq in _iter_seqs(seqs):
-            qry_pos, _, _, occ = self._seed_arrays(seq)
-
-            for hit in self.aligner.map(seq):
-                rows.append(self._hit_row(hit, qry_id, len(seq), qry_pos, occ, hit.ctg, 0))
-
-        return _hit_table(rows)
+        return self._map_queries(self.aligner, seqs, seed_stats, None, 0)
 
     def map_local(
             self,
@@ -620,15 +620,42 @@ class AlignSeed:
         if not local_aligner:
             raise RuntimeError(f'Failed to index reference window: {chrom}:{pos}-{end}')
 
-        rows = []
+        return self._map_queries(local_aligner, seqs, True, chrom, pos)
 
-        for qry_id, seq in _iter_seqs(seqs):
-            qry_pos, _, _, occ = self._seed_arrays(seq)
+    def _map_queries(
+            self,
+            aligner,
+            seqs: Iterable[tuple[str, str]] | Mapping[str, str] | pl.DataFrame | str,
+            seed_stats: bool,
+            chrom: Optional[str],
+            ref_offset: int,
+    ) -> pl.DataFrame:
+        """Map queries with :attr:`n_threads` threads.
 
-            for hit in local_aligner.map(seq):
-                rows.append(self._hit_row(hit, qry_id, len(seq), qry_pos, occ, chrom, pos))
+        :param aligner: mappy aligner (loaded).
+        :param seqs: Queries (see :meth:`map`).
+        :param seed_stats: Count query minimizers and reference anchors for each hit.
+        :param chrom: Reference sequence of all hits (local window), or None for the reference sequence of each hit.
+        :param ref_offset: Offset added to reference coordinates (local window start).
 
-        return _hit_table(rows)
+        :returns: Hit table (:const:`SEED_HIT_SCHEMA`), hits in query order.
+        """
+        def map_one(qry: tuple[Optional[str], str]) -> list[dict[str, Any]]:
+            qry_id, seq = qry
+            qry_pos, _, _, occ = self._seed_arrays(seq) if seed_stats else (None, None, None, None)
+
+            return [
+                self._hit_row(hit, qry_id, len(seq), qry_pos, occ, hit.ctg if chrom is None else chrom, ref_offset)
+                for hit in aligner.map(seq)
+            ]
+
+        if self.n_threads > 1:
+            with ThreadPoolExecutor(self.n_threads) as executor:
+                hit_lists = list(executor.map(map_one, _iter_seqs(seqs)))
+        else:
+            hit_lists = [map_one(qry) for qry in _iter_seqs(seqs)]
+
+        return _hit_table([row for hit_list in hit_lists for row in hit_list])
 
     def ref_seeds(
             self,
@@ -669,7 +696,7 @@ class AlignSeed:
             op_arr = op.row_to_arr(align_ops) if isinstance(align_ops, Mapping) else np.asarray(align_ops)
 
             is_exact = pl.Series(
-                _kernel.exact_ref_kmer(op_arr[:, 0], op_arr[:, 1], pos, end, kmer_pos, self.k, op.EQ),
+                _kernel.exact_ref_kmer(op_arr[:, 0], op_arr[:, 1], pos, end, kmer_pos, self.k),
                 dtype=pl.Boolean
             )
             is_anchor = is_exact & pl.Series(occ == 1)
@@ -735,15 +762,15 @@ class AlignSeed:
         return last_base - self.k + 1, strand.astype(bool), hashes, self.occ.lookup(hashes)
 
     def _hit_row(
-            self, hit, qry_id: Optional[str], qry_len: int, qry_pos: np.ndarray, occ: np.ndarray, chrom: str,
-            ref_offset: int,
+            self, hit, qry_id: Optional[str], qry_len: int, qry_pos: Optional[np.ndarray], occ: Optional[np.ndarray],
+            chrom: str, ref_offset: int,
     ) -> dict[str, Any]:
         """Get a hit table record for a mappy alignment.
 
         :param hit: mappy alignment.
         :param qry_id: Query ID.
         :param qry_len: Query length.
-        :param qry_pos: Query minimizer k-mer start positions.
+        :param qry_pos: Query minimizer k-mer start positions, or None to leave seed and anchor counts null.
         :param occ: Query minimizer occurrence counts.
         :param chrom: Reference sequence of the hit.
         :param ref_offset: Offset added to reference coordinates (local window start).
@@ -753,10 +780,19 @@ class AlignSeed:
         op_arr = np.array([[op_code, op_len] for op_len, op_code in hit.cigar], dtype=np.int64).reshape(-1, 2)
         is_rev = hit.strand < 0
 
-        in_hit = (qry_pos >= hit.q_st) & (qry_pos + self.k <= hit.q_en)
-
         pos = hit.r_st + ref_offset
         end = hit.r_en + ref_offset
+
+        if qry_pos is not None:
+            in_hit = (qry_pos >= hit.q_st) & (qry_pos + self.k <= hit.q_en)
+
+            seed_cols = {
+                'n_seed': int(np.sum(in_hit)),
+                'n_seed_rep': int(np.sum(in_hit & (occ >= self.rep_occ))),
+                **self._count_anchors(op_arr, chrom, pos, end),
+            }
+        else:
+            seed_cols = dict.fromkeys(('n_seed', 'n_seed_rep', 'n_ref_seed', 'n_anchor'))
 
         return {
             'qry_id': qry_id,
@@ -772,9 +808,7 @@ class AlignSeed:
             'identity': hit.mlen / hit.blen if hit.blen > 0 else 0.0,
             'match_bp': hit.mlen,
             'block_bp': hit.blen,
-            'n_seed': int(np.sum(in_hit)),
-            'n_seed_rep': int(np.sum(in_hit & (occ >= self.rep_occ))),
-            **self._count_anchors(op_arr, chrom, pos, end),
+            **seed_cols,
             'align_ops': op.arr_to_row(op_arr),
         }
 
@@ -795,7 +829,7 @@ class AlignSeed:
         is_single = self.occ.lookup(hashes) < 2
 
         is_exact = _kernel.exact_ref_kmer(
-            op_arr[:, 0], op_arr[:, 1], pos, end, kmer_pos[is_single], self.k, op.EQ
+            op_arr[:, 0], op_arr[:, 1], pos, end, kmer_pos[is_single], self.k
         )
 
         return {'n_ref_seed': int(kmer_pos.shape[0]), 'n_anchor': int(np.sum(is_exact))}
@@ -812,10 +846,11 @@ class AlignSeed:
         :raises RuntimeError: If the sequence could not be read.
         """
         if self.ref_fa_filename is not None:
-            if self._ref_fa is None:
-                self._ref_fa = pysam.FastaFile(self.ref_fa_filename)
+            with self._ref_fa_lock:
+                if self._ref_fa is None:
+                    self._ref_fa = pysam.FastaFile(self.ref_fa_filename)
 
-            seq = self._ref_fa.fetch(chrom, pos, end)
+                seq = self._ref_fa.fetch(chrom, pos, end)
         else:
             seq = self.aligner.seq(chrom, pos, end)
 

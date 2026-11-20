@@ -60,7 +60,9 @@ class Variant(ABC):
     :ivar region_ref_qrytrim: Reference region trimmed by query. Initially set to region_ref, but may be altered by
         the variant call. It is stored here to preserve the original reference region if it is changed.
     :ivar vartype: Variant type.
-    :ivar varsubtype: Variant subtype (e.g. TANDEM).
+    :ivar varsubtype: Variant subtype. For complex variants, the reference trace. Not set for insertions: the subtype
+        of an insertion with duplicated regions is set from its regions when calls are integrated
+        (`pav3.call.integrate.set_ins_dup_subtype`).
     :ivar varlen: Variant length.
     :ivar filter_set: Set of filter strings initialized to alignment filters.
     :ivar call_source: Type of evidence supporting the variant call.
@@ -558,10 +560,15 @@ class Variant(ABC):
     ) -> None:
         """Add aligned segments to duplicated loci.
 
+        Overlapping anchors (the reference region at the variant site, `ref_overlap`) are tandem duplications
+        ("is_tandem" True): the query has the region twice in a row. Aligned segments are dispersed duplications
+        ("is_tandem" False), as for the duplications derived from complex variants
+        (:func:`pav3.call.integrate.add_cpx_derived`).
+
         :param ref_overlap: If True, add the reference region if there is a tandem duplication at the variant site.
         """
         dup_regions = [
-            Region(**row)
+            (Region(**row), False)
             for row in (
                 self.interval.df_segment
                 .filter(
@@ -581,10 +588,11 @@ class Variant(ABC):
         ]
 
         if ref_overlap and self.interval.len_ref < 0:
-            dup_regions.append(self.region_ref_qrytrim)
+            dup_regions.append((self.region_ref_qrytrim, True))
 
         self._dup_list.extend([
-            _.as_dict() for _ in sorted(dup_regions)
+            {**region.as_dict(), 'is_tandem': is_tandem}
+            for region, is_tandem in sorted(dup_regions, key=lambda region_tandem: region_tandem[0])
         ])
 
     #
@@ -702,11 +710,9 @@ class InsertionVariant(Variant):
 
             self.region_qry_seq = interval.region_qry
 
-        # Finalize
+        # Finalize. Duplicated regions are tandem or not per region (`seg_aligned_to_dup`), and the insertion's subtype
+        # comes from its regions when calls are integrated (`pav3.call.integrate.set_ins_dup_subtype`).
         self.seg_aligned_to_dup()
-
-        if len_dup > 0 and (len_dup / self.varlen) >= 0.5:
-            self.varsubtype = 'TD'
 
         self.region_ref = Region(
             chrom=interval.region_ref_qryref.chrom,

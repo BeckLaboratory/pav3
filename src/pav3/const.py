@@ -21,10 +21,19 @@ __all__ = [
     'DEFAULT_REMAP_MIN_LEN',
     'DEFAULT_REMAP_MAX_LEN',
     'DEFAULT_REMAP_MAX_REP_PROP',
+    'DEFAULT_TD_SITE_PROP',
+    'DEFAULT_TD_SITE_MAX',
+    'DEFAULT_TD_MAX_GAP_LEN',
+    'DEFAULT_TD_ABUT_BAND',
     'ALIGNMENT_SOURCE_ALIGNER',
     'ALIGNMENT_SOURCE_MERGE',
     'ALIGNMENT_SOURCE_UNALIGNED',
     'ALIGNMENT_SOURCE_INS',
+    'DUP_SUBTYPE_DISPERSED',
+    'DUP_SUBTYPE_TANDEM',
+    'DUP_SUBTYPE_INV',
+    'DUP_SUBTYPE_TANDEM_INV',
+    'DUP_SUBTYPES',
     'INV_K_SIZE',
     'INV_INIT_EXPAND',
     'INV_EXPAND_FACTOR',
@@ -95,7 +104,8 @@ DEFAULT_ALIGN_MERGE: bool = True
 """Merge colinear alignment records fragmented by the aligner (see pav3.align.merge)."""
 
 DEFAULT_ALIGN_MERGE_MAX_GAP: int = 25_000
-"""Maximum reference or query gap between two alignment records to merge them."""
+"""Maximum reference or query gap between two alignment records to merge them. Negative reference gaps (overlaps) of
+up to this size are also allowed."""
 
 DEFAULT_ALIGN_MERGE_FLANK: int = 50
 """Number of aligned bases each alignment record is cut back from a junction before filling the gap."""
@@ -105,7 +115,9 @@ DEFAULT_ALIGN_MERGE_ZDROP: float = 200.0
 Z-drop test, minimap2 "asm20" default)."""
 
 DEFAULT_ALIGN_MERGE_ZDROP_MODEL: str = 'affine::match=1,mismatch=4,gap=6:2;26:1'
-"""Score model for the gap-fill Z-drop test (minimap2 "asm20" scoring)."""
+"""Score model for the gap-fill Z-drop test (minimap2 "asm20" scoring). Penalizes mismatches more than the PAV
+alignment score model (relative to matches), which separates diverged alignments from alignments through unrelated
+sequence."""
 
 DEFAULT_REF_MMI_K: int = 19
 """k-mer size for the reference minimap2 index PAV builds for mapping query segments with mappy."""
@@ -129,6 +141,26 @@ DEFAULT_REMAP_MAX_LEN: int = 1_000_000
 DEFAULT_REMAP_MAX_REP_PROP: float = 0.5
 """Do not map sequence if at least this proportion of its minimizers is repetitive in the reference."""
 
+# Tandem duplication thresholds are constants, not PAV parameters (they may be made tunable later).
+
+DEFAULT_TD_SITE_PROP: float = 0.1
+"""Tandem duplications of remapped insertions: maximum distance from the insertion site to the mapped copy (one
+fragment) or the junction between fragments (two fragments), and maximum length of deletions adjacent to the
+insertion, as a proportion of the insertion length (default of `site_prop` in :func:`pav3.call.td.annotate_td`)."""
+
+DEFAULT_TD_SITE_MAX: int = 50
+"""Tandem duplications of remapped insertions: maximum distance from the insertion site and maximum adjacent deletion
+length (bp), capping DEFAULT_TD_SITE_PROP (default of `site_max` in :func:`pav3.call.td.annotate_td`)."""
+
+DEFAULT_TD_MAX_GAP_LEN: int = 50
+"""Tandem duplications of remapped insertions: unaligned flanks, adjacent deletions, and gaps between fragments must
+score at least as well as one gap of this length under the alignment score model (default of `max_gap_len` in
+:func:`pav3.call.td.annotate_td`)."""
+
+DEFAULT_TD_ABUT_BAND: int = 200
+"""Tandem duplications of remapped insertions: band width (beyond the length difference of the sequences) of the
+alignments comparing an inserted sequence with the reference copies next to its insertion site (default of
+`abut_band` in :func:`pav3.call.td.annotate_td`)."""
 
 #
 # Alignment record sources ("alignment_source" column of alignment tables)
@@ -145,6 +177,31 @@ ALIGNMENT_SOURCE_UNALIGNED: int = 2
 
 ALIGNMENT_SOURCE_INS: int = 3
 """Alignment record for inserted sequence of an intra-alignment insertion, mapped by PAV (pav3.align.remap)."""
+
+
+#
+# Duplication subtypes ("varsubtype" of duplications and of the insertions they are derived from)
+#
+# Each value is the ID of the symbolic ALT allele a duplication is written with in the VCF. An insertion carrying a
+# duplication gets the same subtype as the duplication derived from it.
+#
+
+DUP_SUBTYPE_DISPERSED: str = 'DUP'
+"""Dispersed duplication: the copy is not adjacent to the duplicated region. It is in the same orientation if on the
+same reference sequence, and in either orientation if on another reference sequence."""
+
+DUP_SUBTYPE_TANDEM: str = 'DUP:TANDEM'
+"""Tandem duplication: the copy is adjacent to the duplicated region in the same orientation."""
+
+DUP_SUBTYPE_INV: str = 'DUP:INV'
+"""Dispersed inverted duplication: the copy is on the same reference sequence as the duplicated region, in the opposite
+orientation, and not adjacent to it."""
+
+DUP_SUBTYPE_TANDEM_INV: str = 'DUP:TANDEM:INV'
+"""Inverted tandem duplication: the copy is adjacent to the duplicated region in the opposite orientation."""
+
+DUP_SUBTYPES: tuple[str, ...] = (DUP_SUBTYPE_DISPERSED, DUP_SUBTYPE_TANDEM, DUP_SUBTYPE_INV, DUP_SUBTYPE_TANDEM_INV)
+"""All duplication subtypes."""
 
 
 #

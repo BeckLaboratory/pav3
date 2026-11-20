@@ -4,12 +4,14 @@ __all__ = [
     'expr',
     'integrate',
     'intra',
+    'td',
     'util',
 ]
 
 from . import expr
 from . import integrate
 from . import intra
+from . import td
 from . import util
 
 # import importlib
