@@ -185,6 +185,12 @@ https://common-changelog.org/
   larger variants.
 - Alignment trimming could over-trim when an exact cut-site existed, leaving query or reference bases between the trimmed
   records unaligned. Exact cut-sites are now always preferred.
+- Deletions at the edge of a trimmed alignment record were not filtered (`TRIMREF`, `TRIMQRY`) when trimming cut the
+  record at the deletion. A deletion lies between two query bases, and only the one after it in query coordinates
+  (`qry_pos`) was tested, so when the record was cut between them the deletion stayed and deleted reference bases
+  another record of the haplotype aligns, overlapping that record's calls. A deletion is now filtered unless the query
+  bases on both sides of it are in the trimmed record. In three test samples, 33-84 PASS deletions per haplotype were
+  affected.
 - Large SV calling no longer calls a complex variant (CPX) where an aligner split one alignment into two records with
   identical or nearly identical unaligned sequence on the query and reference between them. Identical calls described
   no change and were dropped from the VCF with a warning, and nearly identical calls (a few SNVs) were written as false

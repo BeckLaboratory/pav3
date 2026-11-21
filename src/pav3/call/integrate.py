@@ -48,6 +48,8 @@ def read_trim_table(
 ) -> pl.DataFrame:
     """Get a table describing trimmed regions.
 
+    Regions are in query coordinates. Record ends trimming did not cut have no region.
+
     :param df_align_none: Alignment table with no trimming.
     :param df_align_qry: Alignment table after query trimming.
     :param df_align_qryref: Alignment table after query and reference trimming.
@@ -117,6 +119,7 @@ def read_trim_table(
 
     return (
         pl.concat(df_trim_region_list)
+        .filter(pl.col('qry_end') > pl.col('qry_pos'))
         .sort(['qry_id', 'qry_pos', 'qry_end'])
         .collect()
     )
@@ -355,10 +358,13 @@ def apply_trim_filter(
 ) -> pl.LazyFrame:
     """Apply alignment trimming filters to a variant table.
 
-    :param df: Variant table.
+    A variant is filtered if its query bases overlap a trimmed region of its alignment record. A deletion has no query
+    bases and lies between query bases "qry_pos" - 1 and "qry_pos", so it is filtered if either flanking base is
+    trimmed. This is exact because trimming cuts records only at aligned bases, never in an insertion or deletion.
+
+    :param df: Variant table (with "vartype").
     :param df_trim: Alignment trimming table.
     """
-
     df = (
         df
         .drop('_index', strict=False)
@@ -368,7 +374,9 @@ def apply_trim_filter(
     df_filter = (
         df
         .with_columns(
-            pl.col('align_source').explode().alias('align_index')
+            pl.col('align_source').explode().alias('align_index'),
+            # Deletions: also test the query base before the deletion
+            (pl.col('qry_pos') - (pl.col('vartype') == 'DEL').cast(pl.Int64)).alias('qry_pos'),
         )
         .join(
             df_trim.select(['align_index', 'qry_pos', 'qry_end', 'filter']),
