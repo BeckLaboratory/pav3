@@ -264,44 +264,62 @@ def row_to_tuples(
 
 def normalize_clipping(
         op_arr: NDArray[np.int_]
-) -> NDArray[np.int_]:
-    """Shift soft clipped bases to hard clipped bases and eliminates non-matching (EQ, X, M) records
-    from the ends of the alignment.
+) -> tuple[NDArray[np.int_], int]:
+    """Normalize the ends of an alignment to at most one hard-clip operation on each side.
+
+    The run of clipping (S, H) and indel (I, D) operations at each end of the alignment is replaced. Query bases in the
+    run (H, S, I) become a single hard-clip operation, and reference bases (D) are removed. Removing D operations from
+    the left end moves the alignment's reference start, so their total length is returned for the caller to add to the
+    reference position. D operations removed from the right end shorten the reference span, which callers recover from
+    the remaining operations.
 
     :param op_arr: Array of operations (n x 2, op_code/op_len columns).
 
-    :returns: Array of operations (n x 2, op_code/op_len columns).
+    :returns: A tuple of the normalized operation array (n x 2, op_code/op_len columns, same dtype as `op_arr`) and the
+        number of reference bases removed from the left end.
 
-    :raises ValueError: If the alignment contains only clipped bases.
+    :raises ValueError: If the alignment contains only clipping and indel operations.
     """
+    norm_set = CLIP_SET | {I, D}
+    n_ops = op_arr.shape[0]
+
     clip_l = 0
     clip_l_i = 0
     clip_r = 0
-    clip_r_i = op_arr.shape[0]
+    clip_r_i = n_ops
+    ref_offset = 0
 
-    norm_set = CLIP_SET | {I, D}
+    while clip_l_i < n_ops and (op_code := op_arr[clip_l_i, 0]) in norm_set:
+        if op_code == D:
+            ref_offset += int(op_arr[clip_l_i, 1])
+        else:
+            clip_l += int(op_arr[clip_l_i, 1])
 
-    while clip_l_i < clip_r_i and op_arr[clip_l_i, 0] in norm_set:
-        clip_l += op_arr[clip_l_i, 1]
         clip_l_i += 1
 
-    while clip_r_i > clip_l_i and op_arr[clip_r_i - 1, 0] in norm_set:
-        clip_r += op_arr[clip_r_i - 1, 1]
+    while clip_r_i > clip_l_i and (op_code := op_arr[clip_r_i - 1, 0]) in norm_set:
+        if op_code != D:
+            clip_r += int(op_arr[clip_r_i - 1, 1])
+
         clip_r_i -= 1
 
     if clip_r_i == clip_l_i:
-        if op_arr.shape[0] > 0:
+        if n_ops > 0:
             raise ValueError('Alignment consists only of removed bases')
 
-        return op_arr
+        return op_arr, 0
+
+    op_list = []
 
     if clip_l > 0:
-        op_arr = np.append([(H, clip_l)], op_arr[clip_l_i:], axis=0)
+        op_list.append(np.array([[H, clip_l]], dtype=op_arr.dtype))
+
+    op_list.append(op_arr[clip_l_i:clip_r_i])
 
     if clip_r > 0:
-        op_arr = np.append(op_arr[:clip_r_i], [(H, clip_r)], axis=0)
+        op_list.append(np.array([[H, clip_r]], dtype=op_arr.dtype))
 
-    return op_arr
+    return np.concatenate(op_list, axis=0), ref_offset
 
 
 def add_hard_clip(

@@ -159,6 +159,12 @@ https://common-changelog.org/
   merging now handles the noisy alignments smoothing was meant for.
 
 ### Fixed
+- Alignment records with more than one clipping or indel operation at the start of the CIGAR (e.g. `H` followed by
+  `S`, `I`, or `D`) failed with "Right-most hard-clip operations must be last", or silently kept operations from the
+  end of the alignment (#17). Deletions at either end of an alignment were counted as hard-clipped query bases, which
+  shifted query coordinates and query lengths, and a leading deletion did not move the reference start. They are now
+  removed, and the reference start moves past a leading deletion. Alignments from PAV's minimap2 step (`--eqx`) do not
+  have these operations at their ends.
 - Variant ID versions (`.1`, `.2`, ...) were assigned in table order among variants with the same base ID and the same
   number of filters, which is not stable between runs (two runs from the same alignments swapped versions on about
   12,000 INS/DEL calls per haplotype, and merging haplotypes swapped versions in the merged callsets and the VCF).

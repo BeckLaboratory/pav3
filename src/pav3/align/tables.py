@@ -348,12 +348,14 @@ def sam_to_align_table(
 
                     op_arr = align_to_seq_ops(op_arr, qry_seq_m, ref_seq_m)
 
-                # Normalize to hard-clipping
+                # Normalize to hard-clipping (deletions removed from the left end move the reference start)
                 try:
-                    op_arr = op.normalize_clipping(op_arr)
+                    op_arr, ref_offset = op.normalize_clipping(op_arr)
                 except ValueError as e:
                     logger.warning(f'Failed to normalize alignment operations: {e}')
                     continue
+
+                pos_ref += ref_offset
 
                 # Get lengths and query position
                 len_qry = np.sum(op_arr[np.isin(op_arr[:, 0], op.CONSUMES_QRY_ARR), 1])
