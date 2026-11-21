@@ -7,7 +7,6 @@ __all__ = [
     'DEFAULT_MIN_ANCHOR_SCORE',
     'DEFAULT_LG_OFF_GAP_MULT',
     'DEFAULT_LG_GAP_SCALE',
-    'DEFAULT_LG_SMOOTH_SEGMENTS',
     'DEFAULT_LG_REF_MATCH_PROP',
     'DEFAULT_ALIGN_MERGE',
     'DEFAULT_ALIGN_MERGE_MAX_GAP',
@@ -79,19 +78,13 @@ anchors.
 """
 
 
-DEFAULT_LG_SMOOTH_SEGMENTS: float = 0.05
-"""
-Smoothing factor as a minimum proportion of variant length to retain. For example, at 0.05,
-any segment smaller than 5% of the total SV length is smoothed out (assuming approximate colinearity)
-simplifying the annotated structure. Variant calls retain the original segments, so while this creates an
-approximation of the structure for the call, the full structure is not lost.
-"""
-
-DEFAULT_LG_REF_MATCH_PROP: float = 0.95
+DEFAULT_LG_REF_MATCH_PROP: float = 0.90
 """
 Large variant candidates with no aligned segments between the anchors are not called if the unaligned query sequence
-matches the reference sequence between the anchors by this proportion or more (length ratio and sequence match). These
-are aligner artifacts splitting one alignment into two records over sequence matching the reference.
+and the reference sequence between the anchors differ in length by no more than this proportion (the shorter is at
+least this proportion of the longer) and the query sequence realigns to the reference sequence with at least this
+identity (matched bases over alignment columns). These are aligner artifacts splitting one alignment into two records
+over sequence matching the reference. Candidates differing more in length are called without realignment.
 """
 
 

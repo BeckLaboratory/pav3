@@ -53,6 +53,14 @@ https://common-changelog.org/
   Tuning parameters (advanced): `align_merge_max_gap`, `align_merge_flank`, `align_merge_zdrop`, and
   `align_merge_zdrop_model`. Gaps are aligned in parallel with the rule's threads (4 in the default profile); the
   result does not depend on the number of threads.
+- With `align_remap`, records mapped from unaligned query sequence are merged into colinear neighboring records in a
+  second merge pass. A gap the first pass did not fill (e.g. rejected by the Z-drop test over a long, divergent gap)
+  whose sequence maps back between its two records is filled on either side of the mapped record, so the variants in
+  it are called within one alignment record instead of the large variant caller calling an insertion, deletion, or
+  complex variant at each end of the mapped record. `align_merge.parquet` and `align_merge_filled_loci.parquet` have a
+  new `merge_pass` column (1 or 2). Second-pass junctions are between records after the first pass and mapping
+  (merged or mapped records, which may not be in `align_premerge.parquet`), and first-pass merged records merged again
+  point to the record they are now part of (`align_index`).
 - **Breaking:** Duplication subtypes (`varsubtype`) are the ID of the duplication's VCF ALT allele: `DUP`
   (dispersed), `DUP:TANDEM`, `DUP:INV` (dispersed and inverted, on the same reference sequence), or `DUP:TANDEM:INV`.
   Tandem is decided for each duplicated region where it is found: the `dup` struct has a new `is_tandem` field, True
@@ -144,6 +152,14 @@ https://common-changelog.org/
   models with any number of affine gap pieces. Global, query-global, and local modes return alignment table-compatible
   records. Adds the `numba` dependency.
 
+### Removed
+- **Breaking:** Reference trace smoothing for complex variants (parameter `lg_smooth_segments`). Complex variant
+  subtypes (`varsubtype`) are the full reference trace (`trace_ref` without lengths). Smoothing removed features
+  shorter than 5% of the variant length from the subtype, so large calls lost large features (in three test samples,
+  it changed the subtype of 20% of PASS complex variants outside centromeric satellites, hiding features up to 214 kbp,
+  e.g. `DEL:INV:DEL` with two 50 kbp deletions reported as `INV`), and some calls had an empty subtype. Alignment
+  merging now handles the noisy alignments smoothing was meant for.
+
 ### Fixed
 - Variant ID versions (`.1`, `.2`, ...) were assigned in table order among variants with the same base ID and the same
   number of filters, which is not stable between runs (two runs from the same alignments swapped versions on about
@@ -155,10 +171,11 @@ https://common-changelog.org/
   exceed.
 - Duplicated regions of large insertions (`dup`) from inverted aligned segments have `is_rev` True (was always
   unset), so duplications derived from them are `<DUP:INV>` on the same reference sequence.
-- Large variant calling skipped intervals of at least 1,000 query k-mers whose sequence matches the reference forward
-  (likely alignment artifacts), judged by the k-mers inside the query region. The region included k-mers reaching into
-  the flank, which match the reference when the breakpoints have homology, so a novel insertion with breakpoint
-  homology and no other matching k-mers was skipped. Only k-mers inside the region are counted now.
+- Large variant calling made no call over intervals of at least 1,000 query k-mers when more than 90% of the query
+  k-mers matching the reference were forward. Query k-mers with no match were not counted, so a novel insertion with a
+  few chance or breakpoint-homology matches was skipped (e.g. tandem repeat expansions of several kbp that `-x asm20`
+  alignments call, lost in every haplotype at recurrent loci). The rule is removed. Intervals are skipped only when
+  the query sequence realigns to the reference gap (`lg_ref_match_prop`).
 - Integrating calls (`call_integrate_sources`) read the reference sequence of derived duplications and CPX-derived
   variants by loading whole reference sequences through a one-sequence cache, which reloaded a chromosome for most
   variants when they were spread over many chromosomes. Regions are now read from the indexed FASTA directly (one
@@ -171,8 +188,11 @@ https://common-changelog.org/
 - Large SV calling no longer calls a complex variant (CPX) where an aligner split one alignment into two records with
   identical or nearly identical unaligned sequence on the query and reference between them. Identical calls described
   no change and were dropped from the VCF with a warning, and nearly identical calls (a few SNVs) were written as false
-  CPX variants. The match threshold is set by the new parameter "lg_ref_match_prop" (0 disables, 1 requires an exact
-  match).
+  CPX variants. A candidate with no aligned segments between its anchors is skipped when the query and reference
+  sequence between the anchors differ in length by at most the new parameter `lg_ref_match_prop` (default 0.90; 0
+  disables, 1 requires an exact match) and the query sequence realigns end to end to the reference sequence with at
+  least that identity (matched bases over alignment columns, PAV aligner with the alignment score model). Candidates
+  differing more in length, or too large to realign, are called.
 - The VCF warning for skipped no-op complex variants names the sample.
 
 ## 3.0.1 - 2026-11-03

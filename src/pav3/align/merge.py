@@ -29,6 +29,12 @@ junction. Merging then runs in query order and reuses them. A fill is aligned ag
 the record before it in the chain was already merged (a cut reaching back into the previous fill), so the result is the
 same for any number of threads.
 
+A second pass (:func:`merge_remapped`) runs after unaligned query sequence between records is mapped
+(:func:`pav3.align.remap.map_unaligned`). Records from that mapping that are colinear with a neighboring record are
+merged into it the same way. A junction rejected in the first pass (e.g. by the Z-drop test over a long, divergent gap)
+whose sequence maps back between its two records is then filled by two shorter fills on either side of the mapped
+record instead of leaving the mapped record as a segment between them.
+
 Merged records are built from the untrimmed records (trim-none), so trimming is re-run on the merged table to produce
 consistent trimmed tables. Merged records are re-scored and get new alignment indexes numbered after the highest index
 in the input table, so an alignment index identifies one record across the input (pre-merge) and merged tables. A merge
@@ -45,6 +51,7 @@ __all__ = [
     'FILLED_LOCI_SCHEMA',
     'find_merge_pairs',
     'merge_alignments',
+    'merge_remapped',
     'get_filled_loci',
     'zdrop_score',
 ]
@@ -52,6 +59,7 @@ __all__ = [
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from collections.abc import Collection
 from typing import Any, Optional
 
 import numpy as np
@@ -65,6 +73,7 @@ from . import op
 from .lcmodel import LCAlignModel
 from .score import ScoreModel, get_score_model
 from .tables import add_records, finalize_records, next_align_index
+from .trim import trim_alignments_qry
 
 DEFAULT_FLANK_RETRY: int = 2
 """Number of times the flank is doubled when the fill does not start and end with a match."""
@@ -99,6 +108,7 @@ MERGE_TABLE_SCHEMA: dict[str, pl.DataType] = {
     'fill_zdrop': pl.Float32,
     'seam_shift': pl.Int64,
     'flank_up': schema.ALIGN['align_index'],
+    'merge_pass': pl.Int8,
 }
 """Merge table schema. One record per candidate junction between two query-trimmed records.
 
@@ -122,6 +132,9 @@ Fields:
 * flank_up: Alignment index of the pre-merge record upstream of the fill on the query (null if no fill was
   attempted). This is "index_l" unless a flank retry cut back past "index_l" into the fill of the previous junction of
   the chain, then it is the record before that fill.
+* merge_pass: 1 for junctions between aligner records, 2 for junctions with a record mapped from unaligned query
+  sequence (:func:`merge_remapped`). Indexes in a second-pass row ("index_l", "index_r", "flank_up") are records of the
+  table after the first pass and mapping (merged or mapped records), which may not be in the pre-merge table.
 """
 
 FILLED_LOCI_SCHEMA: dict[str, pl.DataType] = {
@@ -133,6 +146,7 @@ FILLED_LOCI_SCHEMA: dict[str, pl.DataType] = {
     'qry_end': schema.ALIGN['qry_end'],
     'align_index': schema.ALIGN['align_index'],
     'flank_align_index': pl.Struct({'up': schema.ALIGN['align_index'], 'dn': schema.ALIGN['align_index']}),
+    'merge_pass': pl.Int8,
 }
 """Filled-loci table schema. One record per filled junction in a merged alignment record.
 
@@ -152,7 +166,9 @@ Fields:
 * qry_id, qry_pos, qry_end: Query region aligned by the fill (original query orientation).
 * align_index: Alignment index of the merged record containing the filled locus.
 * flank_align_index: Alignment indexes of the pre-merge records flanking the filled locus, upstream ("up", lower
-  query coordinates) and downstream ("dn", higher query coordinates).
+  query coordinates) and downstream ("dn", higher query coordinates). For a locus filled in the second pass, these are
+  records of the table after the first pass and mapping (see "merge_pass" in :const:`MERGE_TABLE_SCHEMA`).
+* merge_pass: Merge pass that filled the locus (1 or 2).
 
 The region includes the flanks each original record was cut back by and any shift of a gap left across the seam with
 the upstream record on the reference (see "seam_shift" in :const:`MERGE_TABLE_SCHEMA`).
@@ -277,6 +293,8 @@ def merge_alignments(
         zdrop: Optional[float] = const.DEFAULT_ALIGN_MERGE_ZDROP,
         zdrop_score_model: Optional[ScoreModel | str] = const.DEFAULT_ALIGN_MERGE_ZDROP_MODEL,
         n_threads: int = 1,
+        pair_index: Optional[Collection[int]] = None,
+        merge_pass: int = 1,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Merge chains of fragmented colinear alignment records.
 
@@ -297,6 +315,9 @@ def merge_alignments(
         Z-drop test is not applied.
     :param zdrop_score_model: Score model for the Z-drop test.
     :param n_threads: Threads for aligning fills.
+    :param pair_index: If not None, only junctions with at least one record in this collection of alignment indexes
+        are merged.
+    :param merge_pass: Merge pass written to the merge table ("merge_pass").
 
     :returns: A tuple of the untrimmed alignment table with merged records replacing their source records and the
         merge table (:const:`MERGE_TABLE_SCHEMA`). Merged records are re-scored, and their alignment indexes are
@@ -318,6 +339,11 @@ def merge_alignments(
         zdrop = None
 
     df_pair = find_merge_pairs(df_qry, max_gap=max_gap)
+
+    if pair_index is not None:
+        pair_index = list(pair_index)
+
+        df_pair = df_pair.filter(pl.col('index_l').is_in(pair_index) | pl.col('index_r').is_in(pair_index))
 
     if df_pair.height == 0:
         return df_none, pl.DataFrame([], schema=MERGE_TABLE_SCHEMA)
@@ -391,7 +417,7 @@ def merge_alignments(
 
                 merge_rec['flank_up'] = _flank_up(cur, fill_up_pos, pair['index_l'])
 
-            merge_records.append({**pair, **merge_rec})
+            merge_records.append({**pair, **merge_rec, 'merge_pass': merge_pass})
 
             if merged is not None:
                 cur = merged
@@ -453,6 +479,65 @@ def merge_alignments(
     )
 
 
+def merge_remapped(
+        df_none: pl.DataFrame,
+        df_merge: pl.DataFrame,
+        remap_index: Collection[int],
+        df_qry_fai: pl.DataFrame,
+        score_model: Optional[ScoreModel | str] = None,
+        **kwargs: Any,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Merge records mapped from unaligned query sequence into colinear neighboring records (second merge pass).
+
+    After the first pass, unaligned query sequence between records is mapped to the reference
+    (:func:`pav3.align.remap.map_unaligned`). Where a gap the first pass could not fill maps back between its two
+    records (same reference sequence and orientation, colinear), the mapped record splits the gap into two shorter
+    junctions that are filled and merged here like any other junction. Only junctions with at least one mapped record
+    are tried, junctions between other records were tried in the first pass.
+
+    :param df_none: Untrimmed alignment table after the first pass, including the mapped records.
+    :param df_merge: Merge table of the first pass. Alignment indexes of merged records ("align_index") that are merged
+        again in this pass are updated to the record they are part of.
+    :param remap_index: Alignment indexes of the mapped records.
+    :param df_qry_fai: Query FAI table ("qry_id" and "len" columns).
+    :param score_model: Alignment score model.
+    :param kwargs: Additional parameters for :func:`merge_alignments` (except "df_qry", "pair_index", and
+        "merge_pass").
+
+    :returns: A tuple of the untrimmed alignment table after the second pass and the merge table of both passes.
+    """
+    score_model = get_score_model(score_model)
+
+    remap_index = list(remap_index)
+
+    if len(remap_index) == 0:
+        return df_none, df_merge
+
+    df_none, df_merge_2 = merge_alignments(
+        df_none=df_none,
+        df_qry=trim_alignments_qry(df_none, df_qry_fai, score_model=score_model),
+        df_qry_fai=df_qry_fai,
+        score_model=score_model,
+        pair_index=remap_index,
+        merge_pass=2,
+        **kwargs,
+    )
+
+    # Records merged again point to the record they are now part of
+    df_merged_2 = df_merge_2.filter(pl.col('status') == 'MERGED')
+
+    remerged = dict(zip(df_merged_2['index_l'], df_merged_2['align_index'])) | dict(
+        zip(df_merged_2['index_r'], df_merged_2['align_index'])
+    )
+
+    if remerged:
+        df_merge = df_merge.with_columns(
+            pl.col('align_index').replace(remerged)
+        )
+
+    return df_none, pl.concat([df_merge, df_merge_2.cast(MERGE_TABLE_SCHEMA)], how='vertical')
+
+
 def get_filled_loci(df_merge: pl.DataFrame) -> pl.DataFrame:
     """Get the loci of merged alignment records aligned by fills.
 
@@ -488,6 +573,7 @@ def get_filled_loci(df_merge: pl.DataFrame) -> pl.DataFrame:
                 pl.col('flank_up').alias('up'),
                 pl.col('index_r').alias('dn'),
             ).alias('flank_align_index'),
+            'merge_pass',
         )
         .cast(FILLED_LOCI_SCHEMA)
         .sort('chrom', 'pos', 'end', 'qry_id', 'qry_pos')

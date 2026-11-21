@@ -1,4 +1,4 @@
-"""Tests for skipping split alignments whose unaligned query sequence matches the reference gap."""
+"""Tests for skipping split alignments whose unaligned query sequence realigns to the reference gap."""
 from __future__ import annotations
 
 import math
@@ -7,11 +7,11 @@ from types import SimpleNamespace
 
 import Bio.Seq
 import pytest
-from agglovar.seqmatch import MatchScoreModel
-
 from pav3 import const
+from pav3.aligner import AlignMode, PAVAligner
 from pav3.lgsv.interval import ref_gap_match_prop
 from pav3.lgsv.region_kde import VarRegionKde
+from pav3.lgsv.resources import GAP_ALIGNER_BAND
 from pav3.region import Region
 
 
@@ -42,6 +42,7 @@ def _match_prop(
         is_rev: bool = False,
         len_ref: int | None = None,
         len_qry: int | None = None,
+        max_cells: int | None = None,
 ) -> float | None:
     """Embed gaps in flanking sequence and get the match proportion.
 
@@ -52,6 +53,7 @@ def _match_prop(
     :param is_rev: Store the query reverse-complemented (alignment on the reverse strand).
     :param len_ref: Override the reference gap length.
     :param len_qry: Override the query gap length.
+    :param max_cells: Gap aligner cell limit (aligner default if None).
     """
     ref_seq = 'A' * FLANK + ref_gap + 'C' * FLANK
     qry_seq = 'A' * FLANK + qry_gap + 'C' * FLANK
@@ -65,7 +67,9 @@ def _match_prop(
     caller_resources = SimpleNamespace(
         cache_ref={'chr1': ref_seq},
         cache_qry={'q1': qry_seq},
-        match_model=MatchScoreModel(),
+        gap_aligner=PAVAligner(
+            mode=AlignMode.GLOBAL, band=GAP_ALIGNER_BAND, **({} if max_cells is None else {'max_cells': max_cells})
+        ),
     )
 
     return ref_gap_match_prop(
@@ -97,11 +101,17 @@ def test_case_insensitive(min_prop):
     assert _match_prop(GAP_52, GAP_52.lower(), min_prop=min_prop) == 1.0
 
 
-def test_short_gap_one_mismatch():
-    """One mismatch in a short gap costs more than the default allows."""
-    prop = _match_prop(GAP_52, _mismatch(GAP_52, 20))
+def test_short_gap_mismatches():
+    """Identity is matched bases over alignment columns: one mismatch in 52 bp passes, six do not."""
+    assert _match_prop(GAP_52, _mismatch(GAP_52, 20)) == pytest.approx(51 / 52)
 
-    assert prop is not None and prop < MIN_PROP
+    qry_gap = GAP_52
+
+    for pos in (5, 13, 21, 29, 37, 45):
+        qry_gap = _mismatch(qry_gap, pos)
+
+    assert _match_prop(GAP_52, qry_gap) == pytest.approx(46 / 52)
+    assert 46 / 52 < MIN_PROP
 
 
 def test_long_gap_one_mismatch():
@@ -112,17 +122,29 @@ def test_long_gap_one_mismatch():
     assert _match_prop(GAP_600, qry_gap, min_prop=1.0) == 0.0
 
 
+def test_indel_counts():
+    """Gap bases count against identity: a 30 bp deletion in a 600 bp gap leaves 570 matched of 600 columns."""
+    qry_gap = GAP_600[:200] + GAP_600[230:]
+
+    assert _match_prop(GAP_600, qry_gap) == pytest.approx(570 / 600)
+
+
 def test_rotation():
-    """A rotated gap matches by match_prop (tandem repeats), but is not an exact match."""
+    """A rotated gap is a different sequence end to end and does not match."""
     qry_gap = GAP_600[300:] + GAP_600[:300]
 
-    assert _match_prop(GAP_600, qry_gap) >= MIN_PROP
+    assert _match_prop(GAP_600, qry_gap) < MIN_PROP
     assert _match_prop(GAP_600, qry_gap, min_prop=1.0) == 0.0
 
 
 def test_unrelated():
     """Unrelated sequences of the same length do not match."""
-    assert _match_prop(GAP_600, GAP_600[::-1]) < 0.5
+    assert _match_prop(GAP_600, GAP_600[::-1]) < 0.75
+
+
+def test_too_large():
+    """A gap too large for the aligner is not tested (the variant is called)."""
+    assert _match_prop(GAP_600, GAP_600, max_cells=1000) is None
 
 
 def test_length_ratio():

@@ -12,10 +12,13 @@ import pysam
 import pytest
 
 from pav3.align import op
-from pav3.align.merge import FILLED_LOCI_SCHEMA, find_merge_pairs, get_filled_loci, merge_alignments, zdrop_score
+from pav3 import const
+from pav3.align.merge import (
+    FILLED_LOCI_SCHEMA, find_merge_pairs, get_filled_loci, merge_alignments, merge_remapped, zdrop_score
+)
 from pav3.align.records import check_matched_bases, check_record
 from pav3.align.score import get_score_model
-from pav3.align.tables import sam_to_align_table
+from pav3.align.tables import add_records, sam_to_align_table
 from pav3.align.trim import trim_alignments_qry
 from pav3.seq import rev_compl
 
@@ -474,3 +477,87 @@ def test_zdrop_score():
     assert zdrop_score(np.array([[op.EQ, 100], [op.X, 60], [op.EQ, 100]]), score_model) == 240.0
     assert zdrop_score(np.array([[op.EQ, 100], [op.D, 200], [op.I, 200], [op.EQ, 100]]), score_model) == 452.0
     assert zdrop_score(np.array([[op.EQ, 100]]), score_model) == 0.0
+
+
+@pytest.mark.parametrize('is_rev', [False, True])
+def test_merge_remapped(tmp_path, is_rev):
+    """A junction rejected in the first pass is merged through a record mapped from its unaligned sequence."""
+    rng = np.random.default_rng(11)
+    ref_seq = _random_seq(rng, 20_000)
+
+    # 80 bp inserted before chr1:10,000 and chr1:11,000-11,060 deleted
+    qry_seq = ref_seq[:10_000] + _random_seq(rng, 80) + ref_seq[10_000:11_000] + ref_seq[11_060:]
+
+    data = _Data(tmp_path, ref_seq, qry_seq, is_rev=is_rev)
+    data.add(0, 0, 5_000)            # A1
+    data.add(5_000, 5_000, 5_000)    # A2 (abuts A1)
+    data.add(10_000, 10_080, 1_000)  # M: mapped from the unaligned sequence between A2 and B
+    data.add(11_060, 11_080, 8_940)  # B
+    df_none_all, _ = data.tables()
+
+    index_m = df_none_all.filter(pl.col('pos') == 10_000)['align_index'][0]
+    df_m = df_none_all.filter(pl.col('align_index') == index_m).with_columns(
+        alignment_source=pl.lit(const.ALIGNMENT_SOURCE_UNALIGNED, pl.Int8)
+    )
+    df_none = df_none_all.filter(pl.col('align_index') != index_m)
+
+    # First pass: A1 + A2 merge, A2 + B is rejected (Z-drop limit below the insertion's drop)
+    df_none, df_merge = merge_alignments(
+        df_none, trim_alignments_qry(df_none, data.df_qry_fai), data.ref_fa, data.qry_fa, data.df_qry_fai, zdrop=10
+    )
+
+    assert sorted(df_merge['status'].to_list()) == ['MERGED', 'ZDROP']
+    assert df_merge['merge_pass'].to_list() == [1, 1]
+    assert df_none.height == 2
+
+    # Second pass through the mapped record
+    df_none = add_records(df_none, df_m)
+
+    df_none, df_merge = merge_remapped(
+        df_none, df_merge, [index_m], data.df_qry_fai, ref_fa_filename=data.ref_fa, qry_fa_filename=data.qry_fa,
+    )
+
+    assert df_none.height == 1
+
+    row = df_none.row(0, named=True)
+    check_record(row, data.df_qry_fai)
+    check_matched_bases(df_none, data.ref_fa, data.qry_fa)
+
+    assert (row['pos'], row['end']) == (0, 20_000)
+    assert row['alignment_source'] == const.ALIGNMENT_SOURCE_MERGE
+
+    # One insertion and one deletion
+    assert sorted(
+        (code, n) for code, n in zip(row['align_ops']['op_code'], row['align_ops']['op_len']) if code in (op.I, op.D)
+    ) == [(op.I, 80), (op.D, 60)]
+
+    assert sorted(zip(df_merge['merge_pass'], df_merge['status'])) == [
+        (1, 'MERGED'), (1, 'ZDROP'), (2, 'MERGED'), (2, 'MERGED')
+    ]
+
+    # The first-pass merged record points to the record it is now part of
+    assert df_merge.filter(pl.col('status') == 'MERGED')['align_index'].to_list() == [row['align_index']] * 3
+
+    df_filled = get_filled_loci(df_merge)
+    assert df_filled.schema == pl.Schema(FILLED_LOCI_SCHEMA)
+    assert sorted(df_filled['merge_pass'].to_list()) == [1, 2, 2]
+
+
+def test_merge_remapped_none(tmp_path):
+    """Without mapped records, the second pass changes nothing."""
+    rng = np.random.default_rng(12)
+    ref_seq = _random_seq(rng, 3000)
+
+    data = _Data(tmp_path, ref_seq, ref_seq)
+    data.add(0, 0, 1500)
+    data.add(1600, 1600, 1400)
+    df_none, df_qry = data.tables()
+
+    df_none, df_merge = merge_alignments(df_none, df_qry, data.ref_fa, data.qry_fa, data.df_qry_fai)
+
+    df_none_2, df_merge_2 = merge_remapped(
+        df_none, df_merge, [], data.df_qry_fai, ref_fa_filename=data.ref_fa, qry_fa_filename=data.qry_fa,
+    )
+
+    assert df_none_2.equals(df_none)
+    assert df_merge_2.equals(df_merge)

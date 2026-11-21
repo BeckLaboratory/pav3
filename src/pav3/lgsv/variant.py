@@ -29,7 +29,7 @@ from ..inv import get_inv_qry_regions
 from .interval import AnchoredInterval
 from .resources import CallerResources
 from .region_kde import VarRegionKde
-from .struct import get_ref_trace, smooth_ref_trace, qry_trace_str, ref_trace_str
+from .struct import get_ref_trace, qry_trace_str, ref_trace_str
 
 
 CALL_SOURCE: str = 'INTER'
@@ -1189,21 +1189,9 @@ class ComplexVariant(Variant):
 
     def _complete_anno_variant(self):
         """Complete variant annotations."""
-        # Get smoothed segment table
-        if self.caller_resources.pav_params.lg_smooth_segments > 0.0:
-            self.ref_trace_smooth = smooth_ref_trace(
-                df_ref_trace=self.df_ref_trace,
-                varlen=self.varlen,
-                smooth_factor=self.caller_resources.pav_params.lg_smooth_segments
-            )
-            ref_trace_smooth = self.ref_trace_smooth
-        else:
-            self.ref_trace_smooth = None
-            ref_trace_smooth = self.df_ref_trace
-
         self.trace_qry = qry_trace_str(self.interval.df_segment, self.is_pass)
         self.trace_ref = ref_trace_str(self.df_ref_trace, with_len=True)
-        self.varsubtype = ref_trace_str(ref_trace_smooth, with_len=False)
+        self.varsubtype = ref_trace_str(self.df_ref_trace, with_len=False)
 
     @classmethod
     def _row_set(cls) -> set[str]:

@@ -11,7 +11,7 @@ __all__ = [
 
 import polars as pl
 
-from ..inv import get_state_table, test_kde, KDE_STATE_FWD, KDE_STATE_FWDREV, KDE_STATE_REV
+from ..inv import get_state_table, test_kde, KDE_STATE_FWDREV, KDE_STATE_REV
 from ..kde import rl_encoder
 
 from .interval import AnchoredInterval
@@ -27,14 +27,14 @@ class VarRegionKde:
     :ivar df_kde: KDE table see :func:`pav3.inv.get_state_table`.
     :ivar df_rl: Run-length table see :func:`pav3.kde.rl_encoder`.
     :ivar try_inv_kde: If True, try to call an inversion from k-mer density.
-    :ivar try_var: If True, try to call a variant. False indicates aberrant alignment patterns were identified and that
-        calling this region would likely produce a false variant call.
+    :ivar try_var: If True, try to call a variant. False indicates that the interval describes no change (the query
+        sequence between the anchors realigns to the reference gap, see parameter "lg_ref_match_prop") or has too many
+        segments.
     """
 
     def __init__(self,
                  interval: AnchoredInterval,
                  caller_resources: CallerResources,
-                 qry_ref_max_ident: float = 0.90,
                  max_seg_n: int = 50,
                  max_qry_len_kde: int = _MAX_QRY_LEN_KDE
                  ) -> None:
@@ -44,16 +44,10 @@ class VarRegionKde:
 
         :param interval: Anchored interval over alignment fragments.
         :param caller_resources: Caller resources.
-        :param qry_ref_max_ident: If the query and reference identity is this value or greater, do not try a variant
-            call. This often occurs when alignments gap over divergent but similar sequences, but aligners leave the
-            fragments unaligned. These look like substitutions (INS + DEL of similar size), but are not. These
-            variants require better methods to match the unaligned sequences, which PAV does not currently have. For
-            balanced inversions, the reference and query sequences must also be within this length
-            (i.e. min / max >= qry_ref_max_ident).
         :param max_seg_n: If the number of segments is this value or greater, do not try a variant call. No limit if
             None.
-        :param max_qry_len_kde: If the query sequence length is this value or greater, do not try a variant call. No
-            limit if None.
+        :param max_qry_len_kde: If the query sequence length is this value or greater, do not build the KDE (no
+            inversion by k-mer density). No limit if None.
         """
         # Default values
         self.df_kde = None
@@ -67,20 +61,11 @@ class VarRegionKde:
             self.try_var = False
             return
 
-        # Stop on a split alignment with the unaligned query sequence matching the reference gap (no change or a few
-        # SNVs, see parameter "lg_ref_match_prop"). Small variants inside the gap are not recovered.
+        # Stop on a split alignment with the unaligned query sequence realigning to the reference gap (no change or a
+        # few small variants, see parameter "lg_ref_match_prop"). Small variants inside the gap are not recovered.
         if interval.qry_matches_ref_gap:
             self.try_var = False
             return
-
-        # if (
-        #         interval.len_ref <= 0 or (
-        #             min([interval.len_qry, interval.len_ref]) / max([interval.len_qry, interval.len_ref])
-        #         ) < qry_ref_max_ident
-        # ):
-        #     # Always try a variant call if the region is sufficiently divergent (length ratio) or if
-        #     # non-reference sequence is found at the locus.
-        #     self.try_var = True
 
         kmer_n = len(interval.region_qry) - caller_resources.k_util.k_size + 1  # Number of k-mers in the query sequence
 
@@ -147,13 +132,12 @@ class VarRegionKde:
 
                 kde_len_rl = df_rl_sv.select(pl.col('len_kde').sum()).item()
 
-                prop_fwd, prop_fwdrev, prop_rev = (
+                # Proportion of matching k-mers in inverted states. Only k-mers matching the reference region are in
+                # the KDE table, so these are proportions of matching k-mers, not of the query sequence.
+                prop_fwdrev, prop_rev = (
                     (
                         df_rl_sv
                         .select(
-                            prop_fwd=(
-                                    pl.col('len_kde').filter(pl.col('state') == KDE_STATE_FWD).sum() / kde_len_rl
-                            ),
                             prop_fwdrev=(
                                     pl.col('len_kde').filter(pl.col('state') == KDE_STATE_FWDREV).sum() / kde_len_rl
                             ),
@@ -162,18 +146,7 @@ class VarRegionKde:
                             ),
                         )
                     ).row(0)
-                ) if kde_len_rl > 0 else (0, 0, 0)
-
-                # If forward k-mers make most of the original sequence, do not try a variant.
-                # The alignment dropped here, but sequences are similar. Additional methods
-                # are needed to refine the missing alignments for these sequences,
-                # which PAV currently does not have. This prevents false substitution CSVs
-                # (INS + DEL). Small regions are still tried, the "lg_ref_match_prop" check (above) removes small
-                # regions matching the reference. Removing this check for large regions adds many false complex
-                # variants in segmental duplications and pericentromeric regions.
-                if prop_fwd > qry_ref_max_ident:
-                    self.try_var = kmer_n < 1000
-                    return
+                ) if kde_len_rl > 0 else (0, 0)
 
                 # No longer needed, early heuristic
                 # self.try_var = (

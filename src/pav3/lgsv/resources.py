@@ -10,14 +10,17 @@ from typing import Optional, TextIO, Any
 import sys
 
 import agglovar
-from agglovar.seqmatch import MatchScoreModel
 
 from ..align.score import ScoreModel, get_score_model
 from ..align.lift import AlignLift
+from ..aligner import AlignMode, PAVAligner
 from ..io import NullWriter
 from ..params import PavParams
 from ..seq import LRUSequenceCache
 from ..kde import Kde, KdeTruncNorm
+
+GAP_ALIGNER_BAND: int = 200
+"""Band width of the gap aligner beyond the length difference of the sequences it aligns."""
 
 
 @dataclass(repr=False)
@@ -38,7 +41,8 @@ class CallerResources(object):
     :ivar log_file: Write log to this file. If None, discard messages.
     :ivar verbose: Print verbose messages if True.
     :ivar pav_params: PAV pipeline parameters.
-    :ivar match_model: Sequence match model for comparing unaligned query sequence to reference gaps.
+    :ivar gap_aligner: Aligner for realigning unaligned query sequence between two anchors to the reference gap between
+        them (global, banded, with the alignment score model; see :func:`pav3.lgsv.interval.ref_gap_match_prop`).
     :ivar ref_fai: Reference FAI table.
     :ivar qry_fai: Query FAI table.
     :ivar align_lift: Object for lifting alignment coordinates between query and reference through the alignment.
@@ -64,7 +68,7 @@ class CallerResources(object):
     pav_params: Optional[PavParams] = field(
         default_factory=lambda: PavParams(), repr=False
     )
-    match_model: MatchScoreModel = field(default_factory=MatchScoreModel)
+    gap_aligner: PAVAligner = field(init=False)
     align_lift: AlignLift = field(init=False)
     df_ref_fai: pl.DataFrame = field(init=False)
     df_qry_fai: pl.DataFrame = field(init=False)
@@ -129,6 +133,8 @@ class CallerResources(object):
 
         if self.log_file is None:
             self.log_file = NullWriter()
+
+        self.gap_aligner = PAVAligner(self.score_model, mode=AlignMode.GLOBAL, band=GAP_ALIGNER_BAND)
 
         self.cache_qry = LRUSequenceCache(fa_filename=self.qry_fa_filename, max_size=5)
         self.cache_ref = LRUSequenceCache(fa_filename=self.ref_fa_filename, max_size=5)

@@ -475,7 +475,9 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
         description='Merge colinear alignment records the aligner fragmented (e.g. at diverged sequence or moderately '
                     'sized indels). The query and reference between adjacent records are aligned with the alignment '
                     'score model ("align_score_model"), and the records are merged into one record if the alignment '
-                    'is colinear (see "align_merge_zdrop"). Variants in merged gaps are called within the merged '
+                    'is colinear (see "align_merge_zdrop"). With "align_remap", records mapped from unaligned query '
+                    'sequence between records are merged into colinear neighboring records in a second pass. '
+                    'Variants in merged gaps are called within the merged '
                     'alignment record instead of by the large variant caller. Alignments before merging are written '
                     'to "results/{asm_name}/align/{hap}/align_premerge.parquet" ("align_trim-none.parquet" is merged), '
                     'and merged records get new alignment indexes numbered after the highest pre-merge index. Each '
@@ -568,15 +570,6 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
         advanced=True
     ),
     _ConfigParamElement(
-        'lg_smooth_segments', 'float', const.DEFAULT_LG_SMOOTH_SEGMENTS,
-        min=(0.0, True),
-        description='For complex variant calls, smooth aligned segments concatenating adjacent segments if '
-                    'they are this proportion or smaller than the total SV length. The full structure of SVs '
-                    'is accessible in the variant call, but reference and query traces are reported with '
-                    'smoothing applied.',
-        advanced=True
-    ),
-    _ConfigParamElement(
         'lg_cpx_min_aligned_prop', 'float', default=const.DEFAULT_LG_CPX_MIN_ALIGNED_PROP,
         min=(0.0, True), max=(1.0, True),
         description='For complex variant calls, require this proportion of the total SV length to be aligned '
@@ -591,9 +584,10 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
         description='Do not call a large variant over a region where the alignment is broken into two records with no '
                     'aligned segments between them and the unaligned query sequence matches the reference sequence '
                     'between the alignments. The sequences match if the shorter is at least this proportion of the '
-                    'longer and their alignment match proportion (agglovar.seqmatch.MatchScoreModel.match_prop) is '
-                    'at least this value. Sequences longer than 5 kbp are compared by k-mer Jaccard index instead of '
-                    'alignment. A value of 1.0 requires an exact match, and 0.0 disables the check.',
+                    'longer and the query sequence realigns end to end to the reference sequence with at least this '
+                    'identity (matched bases over alignment columns, PAV aligner with the alignment score model). '
+                    'Sequences differing more in length are called without realignment, as are regions too large to '
+                    'realign. A value of 1.0 requires an exact match, and 0.0 disables the check.',
         advanced=True
     ),
     _ConfigParamElement(

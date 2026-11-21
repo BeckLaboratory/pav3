@@ -208,10 +208,6 @@ rule align_tables:
             else:
                 df_merge = pl.DataFrame([], schema=pav3.align.merge.MERGE_TABLE_SCHEMA)
 
-            df_merge.write_parquet(output.pq_merge)
-
-            pav3.align.merge.get_filled_loci(df_merge).write_parquet(output.pq_filled)
-
             # Map unaligned query sequence between alignment records (after merging). New records are added to
             # trim-none and query-trimmed with it.
             if pav_params.align_remap:
@@ -252,6 +248,52 @@ rule align_tables:
                         )
                     except Exception as e:
                         raise ValueError(f'Failed to check matched bases in mapped unaligned sequence: {wildcards.asm_name}-{wildcards.hap}: {e}') from e
+
+                # Second merge pass: merge mapped records into colinear neighboring records. A gap the first pass
+                # could not fill that maps back between its records is filled on either side of the mapped record.
+                if pav_params.align_merge:
+                    n_merge_1 = df_merge.height
+
+                    df_none, df_merge = pav3.align.merge.merge_remapped(
+                        df_none=df_none,
+                        df_merge=df_merge,
+                        remap_index=(
+                            df_none
+                            .filter(pl.col('alignment_source') == pav3.const.ALIGNMENT_SOURCE_UNALIGNED)
+                            ['align_index']
+                        ),
+                        df_qry_fai=df_qry_fai,
+                        score_model=score_model,
+                        ref_fa_filename=ref_fa_filename,
+                        qry_fa_filename=qry_fa_filename,
+                        lc_model=lc_model,
+                        max_gap=pav_params.align_merge_max_gap,
+                        flank=pav_params.align_merge_flank,
+                        zdrop=pav_params.align_merge_zdrop,
+                        zdrop_score_model=pav_params.align_merge_zdrop_model,
+                        n_threads=threads,
+                    )
+
+                    df_merge_2 = df_merge.slice(n_merge_1)
+
+                    print(
+                        f'Mapped records merged ({wildcards.asm_name}-{wildcards.hap}): '
+                        f'{(df_merge_2["status"] == "MERGED").sum():,d} of {df_merge_2.height:,d} junctions',
+                        flush=True
+                    )
+
+                    if pav_params.debug:
+                        try:
+                            pav3.align.records.check_matched_bases(
+                                df_none.filter(pl.col('align_index').is_in(df_merge_2['align_index'].drop_nulls().implode())),
+                                ref_fa_filename, qry_fa_filename
+                            )
+                        except Exception as e:
+                            raise ValueError(f'Failed to check matched bases in merged mapped records: {wildcards.asm_name}-{wildcards.hap}: {e}') from e
+
+            df_merge.write_parquet(output.pq_merge)
+
+            pav3.align.merge.get_filled_loci(df_merge).write_parquet(output.pq_filled)
 
             df_none.write_parquet(output.pq_none)
 

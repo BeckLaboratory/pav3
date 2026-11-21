@@ -20,8 +20,10 @@ import polars as pl
 
 from .. import schema
 
+from ..align import op
 from ..align.features import FeatureGenerator
 from ..align.score import ScoreModel
+from ..aligner import AlignSizeError
 from ..region import Region
 
 from .resources import CallerResources
@@ -103,8 +105,8 @@ class AnchoredInterval:
     :ivar len_ref_qryref: Distance between the anchors on the reference in query-reference-trimmed alignments. May be
         negative if reference trimming did not resolve the overlap between the anchors.
     :ivar len_qry: Distance between the anchors on the query.
-    :ivar ref_match_prop: Match proportion between the unaligned query sequence between the anchors and the reference
-        gap between them (see :func:`ref_gap_match_prop`), or None if the interval was not tested.
+    :ivar ref_match_prop: Identity of the unaligned query sequence between the anchors realigned to the reference gap
+        between them (see :func:`ref_gap_match_prop`), or None if the interval was not tested.
     :ivar qry_matches_ref_gap: True if `ref_match_prop` is at least the "lg_ref_match_prop" parameter. The aligner split
         one contiguous alignment into two records over sequence matching the reference, and the interval describes no
         change.
@@ -867,20 +869,22 @@ def ref_gap_match_prop(
         min_prop: float,
         caller_resources: CallerResources,
 ) -> Optional[float]:
-    """Get the match proportion between the unaligned query sequence between two anchors and the reference gap.
+    """Get the identity of the unaligned query sequence between two anchors realigned to the reference gap.
 
     Aligners sometimes split one contiguous alignment into two collinear records leaving a gap on the reference and the
     query with the same or nearly the same sequence in both. Calling a variant over the gap produces a false complex
     variant (DEL + unaligned query) that differs from the reference by a few bases or not at all.
 
     Only intervals with a gap on both the reference and the query, no aligned segments between the anchors (aligned
-    segments are assumed to be placed correctly by the aligner), and gap lengths within `min_prop` of each other
-    (length of the shorter is at least `min_prop` times the longer) are tested.
+    segments carry structure a realignment of the gap does not see, such as an inverted or templated segment), and gap
+    lengths within `min_prop` of each other (length of the shorter is at least `min_prop` times the longer) are tested.
+    Gaps differing in length by more are a variant without further testing.
 
-    Sequences are compared with the caller resources' match model
-    (:meth:`agglovar.seqmatch.MatchScoreModel.match_prop`), which aligns sequences up to its map limit (5 kbp by
-    default) and compares longer sequences by k-mer Jaccard index. If `min_prop` is 1.0 or greater, sequences are
-    compared for an exact match instead (case-insensitive), returning 1.0 for a match and 0.0 otherwise.
+    The query sequence is aligned end to end to the reference gap (:class:`pav3.aligner.PAVAligner` in global mode,
+    banded, with the caller resources' gap aligner), and the identity is the number of matched bases over the number of
+    alignment columns (matched, mismatched, inserted, and deleted bases), case-insensitive. If the alignment is too
+    large for the aligner, the interval is not tested. If `min_prop` is 1.0 or greater, sequences are compared for an
+    exact match instead (case-insensitive), returning 1.0 for a match and 0.0 otherwise.
 
     :param region_ref: Reference region between the anchors.
     :param region_qry: Query region between the anchors (forward query coordinates, reverse-complemented to reference
@@ -888,10 +892,11 @@ def ref_gap_match_prop(
     :param len_ref: Distance between the anchors on the reference.
     :param len_qry: Distance between the anchors on the query.
     :param seg_n_aligned: Number of aligned segments between the anchors.
-    :param min_prop: Minimum match proportion (parameter "lg_ref_match_prop"). If 0.0 or less, the check is disabled.
-    :param caller_resources: Caller resources with reference and query sequence caches and the match model.
+    :param min_prop: Minimum length ratio and identity (parameter "lg_ref_match_prop"). If 0.0 or less, the check is
+        disabled.
+    :param caller_resources: Caller resources with reference and query sequence caches and the gap aligner.
 
-    :returns: Match proportion, or None if the interval was not tested.
+    :returns: Identity, or None if the interval was not tested.
     """
     if min_prop <= 0.0 or len_ref <= 0 or len_qry <= 0 or seg_n_aligned > 0:
         return None
@@ -908,7 +913,12 @@ def ref_gap_match_prop(
     if min_prop >= 1.0:
         return 1.0 if seq_ref.upper() == seq_qry.upper() else 0.0
 
-    return float(caller_resources.match_model.match_prop(seq_qry, seq_ref))
+    try:
+        op_arr = caller_resources.gap_aligner(seq_qry, seq_ref).op_arr
+    except AlignSizeError:
+        return None
+
+    return float(op_arr[op_arr[:, 0] == op.EQ, 1].sum() / op_arr[:, 1].sum())
 
 
 def gap_sum_score(
