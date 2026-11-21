@@ -103,3 +103,12 @@ def test_merge_index_check(tmp_path):
             'snv', [(df.lazy(), 'S-h1', {'sample': 'S', 'hap': 'h1'})], ref_fa, tmp_path / 'merged.parquet',
             merge_params=get_merge_params('snv'),
         )
+
+    # A table written before every variant had "var_index" (the workflow sets "_index" from "var_index")
+    df_stale = df.drop('var_index', '_index').lazy().with_columns(pl.col('var_index').alias('_index'))
+
+    with pytest.raises(ValueError, match='re-run variant call integration'):
+        merge_haplotypes(
+            'snv', [(df_stale, 'S-h1', {'sample': 'S', 'hap': 'h1'})], ref_fa, tmp_path / 'merged.parquet',
+            merge_params=get_merge_params('snv'),
+        )

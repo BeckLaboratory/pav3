@@ -59,8 +59,9 @@ https://common-changelog.org/
   it are called within one alignment record instead of the large variant caller calling an insertion, deletion, or
   complex variant at each end of the mapped record. `align_merge.parquet` and `align_merge_filled_loci.parquet` have a
   new `merge_pass` column (1 or 2). Second-pass junctions are between records after the first pass and mapping
-  (merged or mapped records, which may not be in `align_premerge.parquet`), and first-pass merged records merged again
-  point to the record they are now part of (`align_index`).
+  (merged or mapped records, which may not be in `align_premerge.parquet`). First-pass merged records merged again
+  point to the record they are now part of (`align_index`), and so do first-pass junctions the second pass joined
+  through a mapped record (keeping their first-pass status, e.g. `ZDROP`).
 - **Breaking:** Duplication subtypes (`varsubtype`) are the ID of the duplication's VCF ALT allele: `DUP`
   (dispersed), `DUP:TANDEM`, `DUP:INV` (dispersed and inverted, on the same reference sequence), or `DUP:TANDEM:INV`.
   Tandem is decided for each duplicated region where it is found: the `dup` struct has a new `is_tandem` field, True
@@ -178,6 +179,11 @@ https://common-changelog.org/
   the query sequence realigns to the reference gap (`lg_ref_match_prop`). The k-mer density table of an interval is
   now built only to test an inversion by k-mer density (was every interval tried): `call_inter` uses 26-31% less CPU
   (HG00096) with identical calls.
+- Inversions by k-mer density depended on an unordered table: the run-length table of k-mer states was grouped without
+  keeping order, and the inversion test trims its first and last runs as flanks. Runs are now in query order (calls
+  were unchanged with the Polars version tested, which happened to return them in order).
+- Merging haplotypes with call tables written before every variant had a `var_index` failed with a Polars
+  `ColumnNotFoundError` instead of the error asking to re-run integration.
 - Integrating calls (`call_integrate_sources`) read the reference sequence of derived duplications and CPX-derived
   variants by loading whole reference sequences through a one-sequence cache, which reloaded a chromosome for most
   variants when they were spread over many chromosomes. Regions are now read from the indexed FASTA directly (one

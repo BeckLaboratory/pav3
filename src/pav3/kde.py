@@ -201,7 +201,7 @@ def rl_encoder(
             pl.col('state').rle_id().alias('_state_rle'),
             pl.int_range(0, pl.count()).alias('_index')
         )
-        .group_by('_state_rle')
+        .group_by('_state_rle', maintain_order=True)
         .agg([
             pl.col('state').first().alias('state'),
             pl.col('_index').first().alias('index_kde'),

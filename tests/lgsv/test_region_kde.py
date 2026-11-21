@@ -122,6 +122,7 @@ class _Data:
 
 @pytest.fixture(scope='module')
 def data(tmp_path_factory) -> _Data:
+    """Reference, query contigs, and caller resources shared by the tests."""
     return _Data(tmp_path_factory.mktemp('region_kde'))
 
 

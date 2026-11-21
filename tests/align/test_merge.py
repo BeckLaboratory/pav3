@@ -535,8 +535,9 @@ def test_merge_remapped(tmp_path, is_rev):
         (1, 'MERGED'), (1, 'ZDROP'), (2, 'MERGED'), (2, 'MERGED')
     ]
 
-    # The first-pass merged record points to the record it is now part of
-    assert df_merge.filter(pl.col('status') == 'MERGED')['align_index'].to_list() == [row['align_index']] * 3
+    # The first-pass merged record, and the junction rejected in the first pass, point to the record they are now
+    # part of (the rejected junction keeps its status)
+    assert df_merge['align_index'].to_list() == [row['align_index']] * 4
 
     df_filled = get_filled_loci(df_merge)
     assert df_filled.schema == pl.Schema(FILLED_LOCI_SCHEMA)

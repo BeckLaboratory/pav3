@@ -588,10 +588,21 @@ def merge_haplotypes(
     # haplotype call tables written before every variant had a "var_index").
     for callset_index, callset in enumerate(callsets):
         df_callset = callset[0] if isinstance(callset, tuple) else callset
+        callset_name = callset[1] if isinstance(callset, tuple) and len(callset) > 1 else callset_index
 
-        if not isinstance(df_callset, (pl.DataFrame, pl.LazyFrame)) or (
-                '_index' not in df_callset.lazy().collect_schema().names()
-        ):
+        if not isinstance(df_callset, (pl.DataFrame, pl.LazyFrame)):
+            continue
+
+        try:
+            columns = df_callset.lazy().collect_schema().names()
+        except pl.exceptions.ColumnNotFoundError as e:
+            # e.g. "_index" set from the "var_index" column of a table written before every variant had one
+            raise ValueError(
+                f'Callset "{callset_name}" is missing a column ({e}); '
+                f're-run variant call integration to number all variants ("var_index")'
+            ) from e
+
+        if '_index' not in columns:
             continue
 
         n_null, n_dup = (
@@ -605,7 +616,6 @@ def merge_haplotypes(
         )
 
         if n_null > 0 or n_dup > 0:
-            callset_name = callset[1] if isinstance(callset, tuple) and len(callset) > 1 else callset_index
             raise ValueError(
                 f'Callset "{callset_name}" has {n_null:,d} null and {n_dup:,d} repeated variant indexes ("_index"); '
                 f're-run variant call integration to number all variants ("var_index")'

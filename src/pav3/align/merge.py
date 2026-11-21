@@ -120,7 +120,9 @@ Fields:
 * is_rev: Orientation of both records.
 * gap_ref, gap_qry: Reference and query gaps between the query-trimmed records (negative reference gap is an overlap).
 * status: "MERGED" if the gap was filled, otherwise the reason it was not ("ZDROP", "CPX", "SIZE", "NO_CUT").
-* align_index: Alignment index of the merged record (null if not merged).
+* align_index: Alignment index of the merged record both records of the junction are part of (null if they are not
+  in one record). Set for a junction the first pass did not merge (status is not "MERGED") if the second pass joined
+  its records through a mapped record (:func:`merge_remapped`).
 * fill_pos, fill_end: Reference coordinates of the fill alignment (null if no fill was attempted).
 * fill_qry_pos, fill_qry_end: Query coordinates of the fill alignment (original query orientation).
 * flank: Flank size of the final fill attempt.
@@ -494,8 +496,9 @@ def merge_remapped(
 
     :param df_none: Untrimmed alignment table after the first pass, including the mapped records ("alignment_source"
         is :const:`pav3.const.ALIGNMENT_SOURCE_UNALIGNED`).
-    :param df_merge: Merge table of the first pass. Alignment indexes of merged records ("align_index") that are merged
-        again in this pass are updated to the record they are part of.
+    :param df_merge: Merge table of the first pass. Alignment indexes ("align_index") are updated to the record both
+        records of a junction are part of after this pass: merged records merged again, and junctions the first pass
+        did not merge whose records this pass joined through a mapped record (keeping their first-pass status).
     :param df_qry_fai: Query FAI table ("qry_id" and "len" columns).
     :param score_model: Alignment score model.
     :param kwargs: Additional parameters for :func:`merge_alignments` (except "df_qry" and "pair_index").
@@ -520,19 +523,38 @@ def merge_remapped(
 
     df_merge_2 = df_merge_2.with_columns(merge_pass=pl.lit(2, MERGE_TABLE_SCHEMA['merge_pass']))
 
-    # Records merged again point to the record they are now part of
-    df_merged_2 = df_merge_2.filter(pl.col('status') == 'MERGED')
+    # First-pass rows point to the record both of their records are now part of: merged records merged again, and
+    # junctions the first pass did not merge whose records this pass joined through a mapped record (the row keeps its
+    # first-pass status)
+    merged_1 = _merged_records(df_merge)
+    merged_2 = _merged_records(df_merge_2)
 
-    remerged = dict(zip(df_merged_2['index_l'], df_merged_2['align_index'])) | dict(
-        zip(df_merged_2['index_r'], df_merged_2['align_index'])
-    )
+    to_final = {
+        index: merged_2[merged_1.get(index, index)]
+        for index in set(df_merge['index_l']) | set(df_merge['index_r'])
+        if merged_1.get(index, index) in merged_2
+    }
 
-    if remerged:
+    if to_final:
+        final_l, final_r = (
+            pl.col(col).replace_strict(to_final, default=None, return_dtype=MERGE_TABLE_SCHEMA['align_index'])
+            for col in ('index_l', 'index_r')
+        )
+
         df_merge = df_merge.with_columns(
-            pl.col('align_index').replace(remerged)
+            align_index=pl.when(final_l == final_r).then(final_l).otherwise(pl.col('align_index'))
         )
 
     return df_none, pl.concat([df_merge, df_merge_2.cast(MERGE_TABLE_SCHEMA)], how='vertical')
+
+
+def _merged_records(df_merge: pl.DataFrame) -> dict[int, int]:
+    """Get the merged record each record of a merged junction is part of ("align_index" of "MERGED" rows)."""
+    df_merged = df_merge.filter(pl.col('status') == 'MERGED')
+
+    return dict(zip(df_merged['index_l'], df_merged['align_index'])) | dict(
+        zip(df_merged['index_r'], df_merged['align_index'])
+    )
 
 
 def get_filled_loci(df_merge: pl.DataFrame) -> pl.DataFrame:
