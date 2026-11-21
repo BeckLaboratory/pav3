@@ -8,6 +8,8 @@ __all__ = [
     'DEFAULT_LG_OFF_GAP_MULT',
     'DEFAULT_LG_GAP_SCALE',
     'DEFAULT_LG_REF_MATCH_PROP',
+    'DEFAULT_LG_TRACE_MERGE_LEN',
+    'DEFAULT_LG_TRACE_MERGE_PROP',
     'DEFAULT_ALIGN_MERGE',
     'DEFAULT_ALIGN_MERGE_MAX_GAP',
     'DEFAULT_ALIGN_MERGE_FLANK',
@@ -87,6 +89,20 @@ and the reference sequence between the anchors differ in length by no more than 
 least this proportion of the longer) and the query sequence realigns to the reference sequence with at least this
 identity (matched bases over alignment columns). These are aligner artifacts splitting one alignment into two records
 over sequence matching the reference. Candidates differing more in length are called without realignment.
+"""
+
+DEFAULT_LG_TRACE_MERGE_LEN: int = 50
+"""
+Reference trace intervals of a complex variant (CPX) between two neighbors of the same type (e.g. "DUP") are absorbed
+into their neighbors if they are shorter than this many bases and no longer than
+DEFAULT_LG_TRACE_MERGE_PROP of the variant. These are breakpoint jitter where two alignment records meet, for example
+"DUP:NML[1]:DUP" at the insertion site of a tandem duplication. Features of at least this length are always kept.
+"""
+
+DEFAULT_LG_TRACE_MERGE_PROP: float = 0.05
+"""
+Reference trace intervals between two neighbors of the same type are absorbed only if they are no longer than this
+proportion of the variant (see DEFAULT_LG_TRACE_MERGE_LEN).
 """
 
 

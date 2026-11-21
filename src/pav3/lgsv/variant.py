@@ -1175,6 +1175,7 @@ class ComplexVariant(Variant):
         self.df_ref_trace = get_ref_trace(
             interval=self.interval,
             df_ref_fai=self.caller_resources.df_ref_fai,
+            varlen=self.varlen,
         )
 
         self.resolved_templ = interval.qry_aligned_pass_prop >= caller_resources.pav_params.lg_cpx_min_aligned_prop

@@ -83,6 +83,15 @@ https://common-changelog.org/
 - **Breaking:** VCF `INFO/SVCLAIM` is `D` (abundance) for `<DUP>`, `<DUP:INV>`, and `<DUP:TANDEM:INV>` (was `J`). An
   adjacency claim on a duplication asserts that the end of the duplicated region is joined to its start, which is
   not true of a dispersed or inverted copy. `<DEL>` and `<DUP:TANDEM>` keep `J`.
+- Complex variant reference traces (`trace_ref`, `varsubtype`, and the reference trace table) merge adjacent intervals
+  of the same type. A trace split where two alignment records meet without a change in copy number is one feature,
+  e.g. a tandem duplication inserted into one alignment record was `DUP:DUP` and is now `DUP`. An interval between two
+  neighbors of the same type is absorbed into them if it is shorter than 50 bp and no longer than 5% of the variant
+  (the larger of the variant length and the reference bases the trace spans), e.g. `DUP:NML[1]:DUP` where the two
+  copies stop one base short of each other. Longer intervals, intervals at the ends of the trace, and intervals between
+  neighbors of different types are kept. Merged intervals take their copy counts from their longest part, so types
+  covering more than one copy number (`HDUP`, and `INVDUP` with one or no forward copy) are one interval. In three
+  test samples, 37 of 1,310 complex variants changed subtype (33 of 872 PASS).
 
 ### Added
 - Remapped insertions: the inserted sequence of intra-alignment insertions (at least 50 bp) is mapped to the

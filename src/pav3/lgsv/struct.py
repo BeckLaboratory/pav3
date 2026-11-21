@@ -2,15 +2,18 @@
 
 __all__ = [
     'get_ref_trace',
+    'merge_ref_trace',
     'qry_trace_str',
     'ref_trace_str',
 ]
 
+import itertools
 from typing import Optional
 
 import polars as pl
 
 from ..align.tables import align_depth_table
+from ..const import DEFAULT_LG_TRACE_MERGE_LEN, DEFAULT_LG_TRACE_MERGE_PROP
 
 from .interval import AnchoredInterval
 
@@ -30,7 +33,8 @@ REF_TRACE_SCHEMA = {
 def get_ref_trace(
         interval: AnchoredInterval,
         df_ref_fai: pl.DataFrame = None,
-        is_pass: Optional[bool] = None
+        is_pass: Optional[bool] = None,
+        varlen: Optional[int] = None,
 ):
     """Get a table representing the trace across the reference locus for this SV.
 
@@ -40,11 +44,18 @@ def get_ref_trace(
     bases at the SV site), but the SV is templated from multiple locations (or contains templated and untemplated
     insertions). In these cases, an empty table is returned.
 
+    Adjacent intervals of the same type are merged, and short intervals between two neighbors of the same type are
+    absorbed into them (see :func:`merge_ref_trace`).
+
     :param interval: Interval to generate a reference trace for.
     :param df_ref_fai: Reference FASTA index table.
     :param is_pass: Variant passed filters. If True, poor alignment segments are removed from the variant call,
         otherwise, they are retained and the full erroneous CSV structure is reported as a filtered variant. If `None`,
         the variant is assumed to pass if both anchors are not filtered.
+    :param varlen: Variant length (query bases between the anchors plus bases duplicated at the variant site for a
+        complex variant). Short intervals are absorbed relative to the larger of this length and the reference bases
+        the trace spans, which measures variants that are mostly deleted reference bases. If `None`, only the
+        reference span is used.
 
     :returns: A reference trace table. Has no rows if there is no reference context at the SV site.
     """
@@ -202,14 +213,98 @@ def get_ref_trace(
         .collect()
     )
 
-    # if list(df_ref_trace.columns) != REF_TRACE_COLUMNS:
-    #     raise RuntimeError(f'Unexpected reference trace columns (Program bug): {", ".join(df_ref_trace.columns)}')
-
-    return (
+    df_ref_trace = (
         df_ref_trace
         .cast(REF_TRACE_SCHEMA)
         .select(REF_TRACE_SCHEMA.keys())
     )
+
+    if df_ref_trace.height < 2:
+        return df_ref_trace
+
+    return merge_ref_trace(
+        df_ref_trace,
+        sv_len=max(varlen or 0, df_ref_trace[-1, 'end'] - df_ref_trace[0, 'pos']),
+    )
+
+
+def merge_ref_trace(
+        df_ref_trace: pl.DataFrame,
+        sv_len: int,
+        min_len: int = DEFAULT_LG_TRACE_MERGE_LEN,
+        min_prop: float = DEFAULT_LG_TRACE_MERGE_PROP,
+) -> pl.DataFrame:
+    """Merge reference trace intervals of the same type.
+
+    The reference trace is a copy-number track: an interval is a run of reference bases covered by the same set of
+    segments, and a new interval starts wherever that set changes, even if the copy number does not. For example, a
+    tandem duplication inserted into one alignment record splits at the insertion site, where the left and right parts
+    of the record meet, and is traced as "DUP:DUP". Adjacent intervals of the same type ("type" column, e.g. "DUP") are
+    one feature and are merged. Types that cover more than one copy-number state ("HDUP" for five or more copies,
+    "INVDUP" for one forward and one reverse copy or two reverse copies) are merged across those states.
+
+    An interval between two neighbors of the same type is absorbed with them into one interval if it is shorter than
+    `min_len` and no longer than `min_prop` of `sv_len`. These are breakpoint jitter where two segments meet, for
+    example "DUP:NML[1]:DUP" when the two copies of a duplication stop one base short of each other. Shorter intervals
+    are absorbed first, and an interval that becomes flanked by two neighbors of the same type after a merge is tested
+    again. Intervals at the ends of the trace and intervals between neighbors of different types are kept at any
+    length.
+
+    :param df_ref_trace: Reference trace table sorted by reference position (see `REF_TRACE_SCHEMA`).
+    :param sv_len: Variant length that `min_prop` is relative to.
+    :param min_len: Absorb intervals shorter than this length.
+    :param min_prop: Absorb intervals no longer than this proportion of `sv_len`.
+
+    :returns: Reference trace table. A merged interval spans its parts, lists the segments of all of them
+        (`seg_index`, sorted), and takes its type and copy counts ("depth", "fwd_count", "rev_count") from its longest
+        part of the type it was merged as (the leftmost if tied). Unmerged intervals are unchanged.
+    """
+    max_absorb = min(min_len - 1, min_prop * sv_len)
+
+    def row_len(row: dict) -> int:
+        return row['end'] - row['pos']
+
+    def merge(parts: list[dict]) -> dict:
+        longest = max(
+            (part for part in parts if part['type'] == parts[0]['type']),
+            key=row_len,
+        )
+
+        return {
+            **longest,
+            'pos': parts[0]['pos'],
+            'end': parts[-1]['end'],
+            'seg_index': sorted({seg_index for part in parts for seg_index in part['seg_index']}),
+        }
+
+    # Merge runs of intervals of the same type
+    row_list = [
+        merge(run) if len(run) > 1 else run[0]
+        for run in (
+            list(run) for _, run in itertools.groupby(df_ref_trace.iter_rows(named=True), key=lambda row: row['type'])
+        )
+    ]
+
+    # Absorb short intervals between neighbors of the same type, shortest first
+    while True:
+        absorb_list = [
+            index for index in range(1, len(row_list) - 1)
+            if (
+                row_list[index - 1]['type'] == row_list[index + 1]['type']
+                and row_len(row_list[index]) <= max_absorb
+            )
+        ]
+
+        if not absorb_list:
+            break
+
+        index = min(absorb_list, key=lambda i: row_len(row_list[i]))
+        row_list[index - 1:index + 2] = [merge(row_list[index - 1:index + 2])]
+
+    if len(row_list) == df_ref_trace.height:
+        return df_ref_trace
+
+    return pl.DataFrame(row_list, schema=df_ref_trace.schema)
 
 
 def qry_trace_str(
