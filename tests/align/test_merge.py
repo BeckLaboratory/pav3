@@ -514,7 +514,7 @@ def test_merge_remapped(tmp_path, is_rev):
     df_none = add_records(df_none, df_m)
 
     df_none, df_merge = merge_remapped(
-        df_none, df_merge, [index_m], data.df_qry_fai, ref_fa_filename=data.ref_fa, qry_fa_filename=data.qry_fa,
+        df_none, df_merge, data.df_qry_fai, ref_fa_filename=data.ref_fa, qry_fa_filename=data.qry_fa,
     )
 
     assert df_none.height == 1
@@ -556,7 +556,7 @@ def test_merge_remapped_none(tmp_path):
     df_none, df_merge = merge_alignments(df_none, df_qry, data.ref_fa, data.qry_fa, data.df_qry_fai)
 
     df_none_2, df_merge_2 = merge_remapped(
-        df_none, df_merge, [], data.df_qry_fai, ref_fa_filename=data.ref_fa, qry_fa_filename=data.qry_fa,
+        df_none, df_merge, data.df_qry_fai, ref_fa_filename=data.ref_fa, qry_fa_filename=data.qry_fa,
     )
 
     assert df_none_2.equals(df_none)

@@ -5,21 +5,17 @@ Each query contig is aligned in two records with sequence between them that the 
 
 from pathlib import Path
 
-import agglovar
 import numpy as np
 import polars as pl
 import pysam
 import pytest
 
-from pav3.align.score import get_score_model
 from pav3.align.tables import sam_to_align_table
 from pav3.align.trim import trim_alignments_qry
-from pav3.kde import KdeTruncNorm
 from pav3.lgsv.call import call_interval
 from pav3.lgsv.interval import AnchoredInterval
 from pav3.lgsv.region_kde import VarRegionKde
 from pav3.lgsv.resources import CallerResources
-from pav3.params import PavParams
 
 MIN_MAPQ = 20
 
@@ -101,20 +97,14 @@ class _Data:
         df_none = sam_to_align_table(sam_path=sam_path, df_qry_fai=df_qry_fai, min_mapq=MIN_MAPQ)
         self.df_qry = trim_alignments_qry(df_none, df_qry_fai)
 
-        pav_params = PavParams()
-
         self.caller_resources = CallerResources(
             df_align_qry=self.df_qry,
             df_align_qryref=self.df_qry,
             df_align_none=df_none,
             ref_fa_filename=self.ref_fa,
             qry_fa_filename=self.qry_fa,
-            score_model=get_score_model(),
-            k_util=agglovar.kmer.util.KmerUtil(pav_params.inv_k_size),
-            kde_model=KdeTruncNorm(pav_params.inv_kde_bandwidth, pav_params.inv_kde_trunc_z, pav_params.inv_kde_func),
             log_file=None,
             verbose=False,
-            pav_params=pav_params,
         )
 
     def interval(self, qry_id: str) -> AnchoredInterval:
@@ -150,8 +140,8 @@ def test_novel_insertion_called(data):
 
     kde = VarRegionKde(interval, data.caller_resources)
 
-    assert kde.df_kde is not None and kde.df_kde.height > 0  # The copied 31-mers match the reference forward
     assert kde.try_var
+    assert not kde.try_inv_kde  # Matching k-mers (the copied 31-mers) are forward
 
     variant = call_interval(interval, data.caller_resources)
 

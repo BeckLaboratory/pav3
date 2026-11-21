@@ -175,7 +175,9 @@ https://common-changelog.org/
   k-mers matching the reference were forward. Query k-mers with no match were not counted, so a novel insertion with a
   few chance or breakpoint-homology matches was skipped (e.g. tandem repeat expansions of several kbp that `-x asm20`
   alignments call, lost in every haplotype at recurrent loci). The rule is removed. Intervals are skipped only when
-  the query sequence realigns to the reference gap (`lg_ref_match_prop`).
+  the query sequence realigns to the reference gap (`lg_ref_match_prop`). The k-mer density table of an interval is
+  now built only to test an inversion by k-mer density (was every interval tried): `call_inter` uses 26-31% less CPU
+  (HG00096) with identical calls.
 - Integrating calls (`call_integrate_sources`) read the reference sequence of derived duplications and CPX-derived
   variants by loading whole reference sequences through a one-sequence cache, which reloaded a chromosome for most
   variants when they were spread over many chromosomes. Regions are now read from the indexed FASTA directly (one

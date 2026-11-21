@@ -203,12 +203,6 @@ def call_interval(
             ComplexVariant, interval, caller_resources, variant_call, var_region_kde
         )
 
-    elif var_region_kde.try_inv_kde:
-        # Try an inversion call if the KDE indicates a psosible inversion even if other tests fail
-        variant_call = try_variant(
-            InversionVariant, interval, caller_resources, variant_call, var_region_kde
-        )
-
     else:
         variant_call = PatchVariant(interval.start_index, interval.end_index)
 
@@ -363,9 +357,7 @@ def try_variant(
     :param caller_resources: Caller resources.
     :param best_variant: Best variant call so far. If there is no variant to check against, a `NullVariant` object
         should be used as this parameter.
-    :param var_region_kde: For regions where the inserted and deleted segments are of similar size, this object
-        describes how well the inserted sequence matches the deleted sequence in forward or reverse orientation. If
-        the forward match is too high, then do not attempt a variant call.
+    :param var_region_kde: Variant region KDE (inversions by k-mer density).
 
     :returns: Best variant call between the new variant of type `var_type` and `best_variant`. May return a
         `NullVariant` if both `best_variant` is a `NullVariant` and the interval does not match a variant of type

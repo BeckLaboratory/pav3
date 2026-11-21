@@ -18,7 +18,7 @@ from typing import Any, Optional
 import Bio.Seq
 import polars as pl
 
-from .. import schema
+from .. import const, schema
 
 from ..align import op
 from ..align.features import FeatureGenerator
@@ -133,7 +133,7 @@ class AnchoredInterval:
     allow_kde_inv: bool = True
     """Inversions may be called from k-mer density (query coordinates are lifted to the reference)."""
 
-    call_source: str = 'INTER'
+    call_source: str = const.CALL_SOURCE_INTER
     """Call source of variants called on the interval ("call_source" column): inter-alignment, between records."""
 
     def __init__(
@@ -573,7 +573,7 @@ class RemapInsInterval(AnchoredInterval):
 
     allow_kde_inv = False
 
-    call_source = 'INTRA'
+    call_source = const.CALL_SOURCE_INTRA
     """Variants called on the interval are intra-alignment variants: the insertion is in one alignment record."""
 
     def __init__(

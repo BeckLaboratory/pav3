@@ -30,7 +30,7 @@ import numpy as np
 import polars as pl
 import pysam
 
-from .. import schema
+from .. import const, schema
 
 from ..align import op
 
@@ -48,7 +48,7 @@ from .util import COMPL_TR_FROM, COMPL_TR_TO, add_var_index, sort_total
 
 
 # Tag variants called with this source
-CALL_SOURCE: str = 'INTRA'
+CALL_SOURCE: str = const.CALL_SOURCE_INTRA
 """Variant call source column value."""
 
 DEFAULT_BATCH_SIZE: int = 5_000_000

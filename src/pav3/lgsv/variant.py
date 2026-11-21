@@ -1,7 +1,6 @@
 """Variant classes."""
 
 __all__ = [
-    'CALL_SOURCE',
     'REF_TRACE_COLUMNS',
     'Variant',
     'InsertionVariant',
@@ -31,9 +30,6 @@ from .resources import CallerResources
 from .region_kde import VarRegionKde
 from .struct import get_ref_trace, qry_trace_str, ref_trace_str
 
-
-CALL_SOURCE: str = 'INTER'
-"""Variant call source column value for variants without an interval (see :attr:`AnchoredInterval.call_source`)."""
 
 _REF_TRACE_COLUMNS_PRE = ['#CHROM', 'POS', 'END', 'DEPTH', 'QRY_ID', 'INDEX']
 """Head reference trace columns."""
@@ -205,7 +201,7 @@ class Variant(ABC):
             .to_series().to_list()
         )) if interval is not None else set()
 
-        self.call_source = interval.call_source if interval is not None else CALL_SOURCE
+        self.call_source = interval.call_source if interval is not None else const.CALL_SOURCE_INTER
 
         self.var_score = float('-inf')
         self.templ_res = False

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import Bio.Seq
 import pytest
 from pav3 import const
-from pav3.aligner import AlignMode, PAVAligner
+from pav3.aligner import DEFAULT_MAX_CELLS, AlignMode, PAVAligner
 from pav3.lgsv.interval import ref_gap_match_prop
 from pav3.lgsv.region_kde import VarRegionKde
 from pav3.lgsv.resources import GAP_ALIGNER_BAND
@@ -42,7 +42,7 @@ def _match_prop(
         is_rev: bool = False,
         len_ref: int | None = None,
         len_qry: int | None = None,
-        max_cells: int | None = None,
+        max_cells: int = DEFAULT_MAX_CELLS,
 ) -> float | None:
     """Embed gaps in flanking sequence and get the match proportion.
 
@@ -53,7 +53,7 @@ def _match_prop(
     :param is_rev: Store the query reverse-complemented (alignment on the reverse strand).
     :param len_ref: Override the reference gap length.
     :param len_qry: Override the query gap length.
-    :param max_cells: Gap aligner cell limit (aligner default if None).
+    :param max_cells: Gap aligner cell limit.
     """
     ref_seq = 'A' * FLANK + ref_gap + 'C' * FLANK
     qry_seq = 'A' * FLANK + qry_gap + 'C' * FLANK
@@ -67,9 +67,7 @@ def _match_prop(
     caller_resources = SimpleNamespace(
         cache_ref={'chr1': ref_seq},
         cache_qry={'q1': qry_seq},
-        gap_aligner=PAVAligner(
-            mode=AlignMode.GLOBAL, band=GAP_ALIGNER_BAND, **({} if max_cells is None else {'max_cells': max_cells})
-        ),
+        gap_aligner=PAVAligner(mode=AlignMode.GLOBAL, band=GAP_ALIGNER_BAND, max_cells=max_cells),
     )
 
     return ref_gap_match_prop(

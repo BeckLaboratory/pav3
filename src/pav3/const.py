@@ -31,6 +31,8 @@ __all__ = [
     'ALIGNMENT_SOURCE_MERGE',
     'ALIGNMENT_SOURCE_UNALIGNED',
     'ALIGNMENT_SOURCE_INS',
+    'CALL_SOURCE_INTRA',
+    'CALL_SOURCE_INTER',
     'VAR_INDEX_SOURCE_SHIFT',
     'VAR_INDEX_SOURCE',
     'DUP_SUBTYPE_DISPERSED',
@@ -193,6 +195,17 @@ ALIGNMENT_SOURCE_UNALIGNED: int = 2
 
 ALIGNMENT_SOURCE_INS: int = 3
 """Alignment record for inserted sequence of an intra-alignment insertion, mapped by PAV (pav3.align.remap)."""
+
+
+#
+# Variant call sources ("call_source" column of variant tables)
+#
+
+CALL_SOURCE_INTRA: str = 'INTRA'
+"""Intra-alignment variant, called inside one alignment record."""
+
+CALL_SOURCE_INTER: str = 'INTER'
+"""Inter-alignment variant, called between alignment records."""
 
 
 #

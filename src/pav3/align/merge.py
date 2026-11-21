@@ -294,7 +294,6 @@ def merge_alignments(
         zdrop_score_model: Optional[ScoreModel | str] = const.DEFAULT_ALIGN_MERGE_ZDROP_MODEL,
         n_threads: int = 1,
         pair_index: Optional[Collection[int]] = None,
-        merge_pass: int = 1,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Merge chains of fragmented colinear alignment records.
 
@@ -317,7 +316,6 @@ def merge_alignments(
     :param n_threads: Threads for aligning fills.
     :param pair_index: If not None, only junctions with at least one record in this collection of alignment indexes
         are merged.
-    :param merge_pass: Merge pass written to the merge table ("merge_pass").
 
     :returns: A tuple of the untrimmed alignment table with merged records replacing their source records and the
         merge table (:const:`MERGE_TABLE_SCHEMA`). Merged records are re-scored, and their alignment indexes are
@@ -417,7 +415,7 @@ def merge_alignments(
 
                 merge_rec['flank_up'] = _flank_up(cur, fill_up_pos, pair['index_l'])
 
-            merge_records.append({**pair, **merge_rec, 'merge_pass': merge_pass})
+            merge_records.append({**pair, **merge_rec, 'merge_pass': 1})
 
             if merged is not None:
                 cur = merged
@@ -482,7 +480,6 @@ def merge_alignments(
 def merge_remapped(
         df_none: pl.DataFrame,
         df_merge: pl.DataFrame,
-        remap_index: Collection[int],
         df_qry_fai: pl.DataFrame,
         score_model: Optional[ScoreModel | str] = None,
         **kwargs: Any,
@@ -495,22 +492,21 @@ def merge_remapped(
     junctions that are filled and merged here like any other junction. Only junctions with at least one mapped record
     are tried, junctions between other records were tried in the first pass.
 
-    :param df_none: Untrimmed alignment table after the first pass, including the mapped records.
+    :param df_none: Untrimmed alignment table after the first pass, including the mapped records ("alignment_source"
+        is :const:`pav3.const.ALIGNMENT_SOURCE_UNALIGNED`).
     :param df_merge: Merge table of the first pass. Alignment indexes of merged records ("align_index") that are merged
         again in this pass are updated to the record they are part of.
-    :param remap_index: Alignment indexes of the mapped records.
     :param df_qry_fai: Query FAI table ("qry_id" and "len" columns).
     :param score_model: Alignment score model.
-    :param kwargs: Additional parameters for :func:`merge_alignments` (except "df_qry", "pair_index", and
-        "merge_pass").
+    :param kwargs: Additional parameters for :func:`merge_alignments` (except "df_qry" and "pair_index").
 
     :returns: A tuple of the untrimmed alignment table after the second pass and the merge table of both passes.
     """
     score_model = get_score_model(score_model)
 
-    remap_index = list(remap_index)
+    remap_index = df_none.filter(pl.col('alignment_source') == const.ALIGNMENT_SOURCE_UNALIGNED)['align_index']
 
-    if len(remap_index) == 0:
+    if remap_index.len() == 0:
         return df_none, df_merge
 
     df_none, df_merge_2 = merge_alignments(
@@ -519,9 +515,10 @@ def merge_remapped(
         df_qry_fai=df_qry_fai,
         score_model=score_model,
         pair_index=remap_index,
-        merge_pass=2,
         **kwargs,
     )
+
+    df_merge_2 = df_merge_2.with_columns(merge_pass=pl.lit(2, MERGE_TABLE_SCHEMA['merge_pass']))
 
     # Records merged again point to the record they are now part of
     df_merged_2 = df_merge_2.filter(pl.col('status') == 'MERGED')

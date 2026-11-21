@@ -143,6 +143,16 @@ rule align_tables:
             score_model = pav3.align.score.get_score_model(pav_params.align_score_model)
             lc_model = pav3.align.lcmodel.get_model(pav_params.lc_model)
 
+            def check_bases(df, what, expr=None):
+                """Check matched bases of alignment records (rows matching `expr` if given) in debug mode."""
+                if pav_params.debug:
+                    try:
+                        pav3.align.records.check_matched_bases(
+                            df if expr is None else df.filter(expr), ref_fa_filename, qry_fa_filename
+                        )
+                    except Exception as e:
+                        raise ValueError(f'Failed to check matched bases {what}: {wildcards.asm_name}-{wildcards.hap}: {e}') from e
+
             # Trim-none: Read alignments as a BED file.
             df_none = pav3.align.tables.sam_to_align_table(
                 sam_path=Path(input.sam),
@@ -153,11 +163,7 @@ rule align_tables:
                 ref_fa_filename=ref_fa_filename,
             )
 
-            if pav_params.debug:
-                try:
-                    pav3.align.records.check_matched_bases(df_none, ref_fa_filename, qry_fa_filename)
-                except Exception as e:
-                    raise ValueError(f'Failed to check matched bases before trimming: {e}') from e
+            check_bases(df_none, 'before trimming')
 
             # Apply depth filter
             if pav_params.align_trim_max_depth > 0:
@@ -172,39 +178,35 @@ rule align_tables:
             # highest index in this table.
             df_none.write_parquet(output.pq_premerge)
 
-            # Merge fragmented alignment records (trim-none is the merged table)
-            if pav_params.align_merge:
-                df_merge_qry = pav3.align.trim.trim_alignments_qry(
-                    df=df_none,
-                    df_qry_fai=df_qry_fai,
-                    score_model=score_model,
-                )
+            # Merge fragmented alignment records (trim-none is the merged table). Both passes use the same parameters.
+            merge_kwargs = dict(
+                ref_fa_filename=ref_fa_filename,
+                qry_fa_filename=qry_fa_filename,
+                df_qry_fai=df_qry_fai,
+                score_model=score_model,
+                lc_model=lc_model,
+                max_gap=pav_params.align_merge_max_gap,
+                flank=pav_params.align_merge_flank,
+                zdrop=pav_params.align_merge_zdrop,
+                zdrop_score_model=pav_params.align_merge_zdrop_model,
+                n_threads=threads,
+            )
 
+            if pav_params.align_merge:
                 df_none, df_merge = pav3.align.merge.merge_alignments(
                     df_none=df_none,
-                    df_qry=df_merge_qry,
-                    ref_fa_filename=ref_fa_filename,
-                    qry_fa_filename=qry_fa_filename,
-                    df_qry_fai=df_qry_fai,
-                    score_model=score_model,
-                    lc_model=lc_model,
-                    max_gap=pav_params.align_merge_max_gap,
-                    flank=pav_params.align_merge_flank,
-                    zdrop=pav_params.align_merge_zdrop,
-                    zdrop_score_model=pav_params.align_merge_zdrop_model,
-                    n_threads=threads,
+                    df_qry=pav3.align.trim.trim_alignments_qry(
+                        df=df_none,
+                        df_qry_fai=df_qry_fai,
+                        score_model=score_model,
+                    ),
+                    **merge_kwargs,
                 )
 
-                del df_merge_qry
-
-                if pav_params.debug:
-                    try:
-                        pav3.align.records.check_matched_bases(
-                            df_none.filter(pl.col('align_index').is_in(df_merge['align_index'].drop_nulls().implode())),
-                            ref_fa_filename, qry_fa_filename
-                        )
-                    except Exception as e:
-                        raise ValueError(f'Failed to check matched bases in merged alignment records: {wildcards.asm_name}-{wildcards.hap}: {e}') from e
+                check_bases(
+                    df_none, 'in merged alignment records',
+                    pl.col('align_index').is_in(df_merge['align_index'].drop_nulls().implode())
+                )
             else:
                 df_merge = pl.DataFrame([], schema=pav3.align.merge.MERGE_TABLE_SCHEMA)
 
@@ -238,43 +240,21 @@ rule align_tables:
                     flush=True
                 )
 
-                if pav_params.debug:
-                    try:
-                        pav3.align.records.check_matched_bases(
-                            df_none.filter(
-                                pl.col('alignment_source') == pav3.const.ALIGNMENT_SOURCE_UNALIGNED
-                            ),
-                            ref_fa_filename, qry_fa_filename
-                        )
-                    except Exception as e:
-                        raise ValueError(f'Failed to check matched bases in mapped unaligned sequence: {wildcards.asm_name}-{wildcards.hap}: {e}') from e
+                check_bases(
+                    df_none, 'in mapped unaligned sequence',
+                    pl.col('alignment_source') == pav3.const.ALIGNMENT_SOURCE_UNALIGNED
+                )
 
                 # Second merge pass: merge mapped records into colinear neighboring records. A gap the first pass
                 # could not fill that maps back between its records is filled on either side of the mapped record.
                 if pav_params.align_merge:
-                    n_merge_1 = df_merge.height
-
                     df_none, df_merge = pav3.align.merge.merge_remapped(
                         df_none=df_none,
                         df_merge=df_merge,
-                        remap_index=(
-                            df_none
-                            .filter(pl.col('alignment_source') == pav3.const.ALIGNMENT_SOURCE_UNALIGNED)
-                            ['align_index']
-                        ),
-                        df_qry_fai=df_qry_fai,
-                        score_model=score_model,
-                        ref_fa_filename=ref_fa_filename,
-                        qry_fa_filename=qry_fa_filename,
-                        lc_model=lc_model,
-                        max_gap=pav_params.align_merge_max_gap,
-                        flank=pav_params.align_merge_flank,
-                        zdrop=pav_params.align_merge_zdrop,
-                        zdrop_score_model=pav_params.align_merge_zdrop_model,
-                        n_threads=threads,
+                        **merge_kwargs,
                     )
 
-                    df_merge_2 = df_merge.slice(n_merge_1)
+                    df_merge_2 = df_merge.filter(pl.col('merge_pass') == 2)
 
                     print(
                         f'Mapped records merged ({wildcards.asm_name}-{wildcards.hap}): '
@@ -282,14 +262,10 @@ rule align_tables:
                         flush=True
                     )
 
-                    if pav_params.debug:
-                        try:
-                            pav3.align.records.check_matched_bases(
-                                df_none.filter(pl.col('align_index').is_in(df_merge_2['align_index'].drop_nulls().implode())),
-                                ref_fa_filename, qry_fa_filename
-                            )
-                        except Exception as e:
-                            raise ValueError(f'Failed to check matched bases in merged mapped records: {wildcards.asm_name}-{wildcards.hap}: {e}') from e
+                    check_bases(
+                        df_none, 'in merged mapped records',
+                        pl.col('align_index').is_in(df_merge_2['align_index'].drop_nulls().implode())
+                    )
 
             df_merge.write_parquet(output.pq_merge)
 
@@ -310,11 +286,7 @@ rule align_tables:
             except Exception as e:
                 raise ValueError(f'Failed to check alignment records (qry trimmed): {wildcards.asm_name}-{wildcards.hap}: {e}') from e
 
-            if pav_params.debug:
-                try:
-                    pav3.align.records.check_matched_bases(df_qry, ref_fa_filename, qry_fa_filename)
-                except Exception as e:
-                    raise ValueError(f'Failed to check matched bases post trimming (qry trimmed): {wildcards.asm_name}-{wildcards.hap}: {e}') from e
+            check_bases(df_qry, 'post trimming (qry trimmed)')
 
             df_qry.write_parquet(output.pq_qry)
 
@@ -332,11 +304,7 @@ rule align_tables:
             except Exception as e:
                 raise ValueError(f'Failed to check alignment records (qry & ref trimmed): {wildcards.asm_name}-{wildcards.hap}: {e}') from e
 
-            if pav_params.debug:
-                try:
-                    pav3.align.records.check_matched_bases(df_qryref, ref_fa_filename, qry_fa_filename)
-                except Exception as e:
-                    raise ValueError(f'Failed to check matched bases post trimming (qry & ref trimmed): {wildcards.asm_name}-{wildcards.hap}: {e}') from e
+            check_bases(df_qryref, 'post trimming (qry & ref trimmed)')
 
             df_qryref.write_parquet(output.pq_qryref)
 
