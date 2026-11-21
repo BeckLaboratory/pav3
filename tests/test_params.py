@@ -86,9 +86,9 @@ def test_lg_ref_match_prop():
 
 
 def test_align_params_default():
-    """minimap2 aligns with the "asm5" preset by default, and explicit or named parameters override it."""
-    assert PavParams('asm', {}).align_params == '-x asm5'
-    assert PavParams('asm', {'align_params': '-x asm20'}).align_params == '-x asm20'
+    """minimap2 aligns with the "asm20" preset by default, and explicit or named parameters override it."""
+    assert PavParams('asm', {}).align_params == '-x asm20'
+    assert PavParams('asm', {'align_params': '-x asm5'}).align_params == '-x asm5'
     assert PavParams('asm', {'align_params': 'pav2'}).align_params.startswith('-x asm20 ')
 
 

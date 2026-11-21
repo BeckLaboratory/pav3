@@ -31,7 +31,7 @@ DEFAULT_ALIGNER: str = 'minimap2'
 """Default alignment program."""
 
 DEFAULT_ALIGNER_PARAMS: dict[str, str] = {
-    'minimap2': '-x asm5',
+    'minimap2': '-x asm20',
     'lra': '',
 }
 """Default alignment parameters by aligner."""
@@ -401,10 +401,10 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
     ),
     _ConfigParamElement(
         'align_params', 'str', is_null=True,
-        description='Parameters for the aligner. Default depends on aligner (minimap2: "-x asm5"). minimap2 '
-                    'breaks "-x asm5" alignments into colinear fragments at diverged sequence and moderately sized '
-                    'indels, which PAV re-joins by merging alignment records (see "align_merge"). Keyword "pav2" '
-                    'reverts to legacy parameters used by PAV versions 1 & 2.'
+        description='Parameters for the aligner. Default depends on aligner (minimap2: "-x asm20"). Presets that '
+                    'break alignments into colinear fragments at diverged sequence and moderately sized indels (e.g. '
+                    'minimap2 "-x asm5") are re-joined by merging alignment records (see "align_merge"). Keyword '
+                    '"pav2" reverts to legacy parameters used by PAV versions 1 & 2.'
     ),
     _ConfigParamElement(
         'ref_mmi', 'str',

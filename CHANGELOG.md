@@ -35,9 +35,6 @@ https://common-changelog.org/
   Segments are mapped with the rule's threads (4 in the default profile).
 - Alignment tables have a new `alignment_source` column: 0 for aligner records, 1 for merged records, 2 for mapped
   unaligned sequence, and 3 for remapped insertions.
-- The default minimap2 alignment preset is `-x asm5` (was `-x asm20`). Alignment records minimap2 fragments with this
-  preset are re-joined by alignment merging (`align_merge`, below). Set `align_params: "-x asm20"` for the previous
-  default.
 - Colinear alignment records fragmented by the aligner are merged into one record before trimming (new parameter
   `align_merge`, on by default). The gap between adjacent records is re-aligned with the alignment score model, and
   records are merged unless the gap alignment fails a minimap2-style Z-drop test (unrelated or inverted sequence),
