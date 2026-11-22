@@ -479,7 +479,8 @@ def align_depth_table(
 
     :param df: Alignment table.
     :param df_fai: Reference FASTA index table. Must have a column named "len" and a column matching the first element
-        of `coord_cols`.
+        of `coord_cols`. If given, each chromosome with alignments is covered from position 0 to its end, including
+        intervals with depth 0. If `None`, only intervals with depth greater than 0 are reported.
     :param coord_cols: Coordinate columns to use for depth. Typically ('chrom', 'pos', 'end') or
         ('qry_id', 'qry_pos', 'qry_end'). If a string, must be "ref" (for chrom, pos, end) or
         "qry" (for qry_id, qry_pos, qry_end).
@@ -616,7 +617,10 @@ def align_depth_table(
         )
 
         # Ends
-        if df_fai is not None and (min_pos := df_depth.select(pl.col('pos').min())['pos'][0]) > 0:
+        if df_fai is None:
+            df_depth = df_depth.filter(pl.col('depth') > 0)
+
+        elif (min_pos := df_depth.select(pl.col('pos').min())['pos'][0]) > 0:
             df_depth = (
                 pl.concat([
                     pl.DataFrame({
@@ -630,8 +634,6 @@ def align_depth_table(
                 ])
                 .select(df_depth.columns)
             )
-        else:
-            df_depth = df_depth.filter(pl.col('depth') > 0)
 
         df_depth_list.append(df_depth)
 

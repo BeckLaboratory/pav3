@@ -10,6 +10,8 @@ __all__ = [
     'DEFAULT_LG_REF_MATCH_PROP',
     'DEFAULT_LG_TRACE_MERGE_LEN',
     'DEFAULT_LG_TRACE_MERGE_PROP',
+    'DEFAULT_LG_TRACE_TRIM_LEN',
+    'DEFAULT_LG_TRACE_TRIM_PROP',
     'DEFAULT_ALIGN_MERGE',
     'DEFAULT_ALIGN_MERGE_MAX_GAP',
     'DEFAULT_ALIGN_MERGE_FLANK',
@@ -103,6 +105,18 @@ DEFAULT_LG_TRACE_MERGE_PROP: float = 0.05
 """
 Reference trace intervals between two neighbors of the same type are absorbed only if they are no longer than this
 proportion of the variant (see DEFAULT_LG_TRACE_MERGE_LEN).
+"""
+
+DEFAULT_LG_TRACE_TRIM_LEN: int = 50
+"""
+Reference trace intervals at the ends of a complex variant's trace shorter than this many bases and shorter than
+DEFAULT_LG_TRACE_TRIM_PROP of the variant are removed (see :func:`pav3.lgsv.struct.trim_ref_trace`).
+"""
+
+DEFAULT_LG_TRACE_TRIM_PROP: float = 0.01
+"""
+Reference trace intervals at the ends of the trace are removed only if they are shorter than this proportion of the
+variant (see DEFAULT_LG_TRACE_TRIM_LEN).
 """
 
 

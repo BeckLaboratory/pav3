@@ -92,6 +92,27 @@ https://common-changelog.org/
   neighbors of different types are kept. Merged intervals take their copy counts from their longest part, so types
   covering more than one copy number (`HDUP`, and `INVDUP` with one or no forward copy) are one interval. In three
   test samples, 37 of 1,310 complex variants changed subtype (33 of 872 PASS).
+- Complex variant reference traces drop short intervals at their ends. Intervals before the first and after the last
+  interval at least 50 bp or at least 1% of the variant long (the same variant length as for merging) are removed. These
+  are breakpoint features where a segment meets an anchor, not part of the variant structure, e.g.
+  `DEL[19,620]:INV[2,279]:DEL[17]` is now `DEL:INV`. A trace of only short intervals (e.g. `DUP[2]` at the insertion
+  site of inserted sequence copied from elsewhere) is empty, like an insertion with no reference context. Interior
+  intervals are kept at any length. In three test samples, 25 PASS complex variants changed subtype: 12 became empty
+  (e.g. `DUP[2]`, `DEL[1]`), and 13 lost a breakpoint feature of an inversion.
+- Large variant calling anchors variants on alignment records inside colinear ranges. If two records of a query anchor a
+  variant that passes the anchor test (variant score plus the lesser anchor score at least 0), the records between them
+  that are colinear with both (same chromosome and strand, in reference order, each starting and ending after the one
+  before it, so gaps and overlaps are allowed but one record may not contain another) are anchors for variants between
+  records of the range, supported by the lesser score of the two outer anchors instead of their own. Records failing
+  filters do not border a range and keep their own score, so a passing variant is not split into filtered calls at a
+  record it does not include in its structure. A short record between two deletions can now anchor each deletion, where
+  the event was one complex variant (`DEL:NML:DEL`), and events dropped because no record pair could anchor them are
+  called. Records next to each other in a range are tested if the range supports them, and others only within the
+  record's own reach. Most junctions carry unaligned sequence of more than 50 bp, so split calls are mostly complex
+  deletions with inserted sequence (`CPX` `DEL`). In three test samples (six haplotypes), calls changed at 64 loci (55
+  in centromeric satellites): 80 new PASS calls replace 17, and no PASS call was lost. 17 of 46 `DEL:NML:DEL` calls were
+  split. Outside satellites, a 142.6 kbp deletion on chr17 (three haplotypes) and 131-312 kbp substitutions at
+  chr7:128-129 Mbp are now called.
 
 ### Added
 - Remapped insertions: the inserted sequence of intra-alignment insertions (at least 50 bp) is mapped to the
@@ -168,6 +189,21 @@ https://common-changelog.org/
   merging now handles the noisy alignments smoothing was meant for.
 
 ### Fixed
+- Complex variant reference traces lost every deleted interval on a chromosome whose first alignment record starts at
+  position 0 (common with T2T references): the depth table built with a FASTA index (`align_depth_table`) dropped all
+  depth-0 intervals of such a chromosome instead of only the leading one. A `DEL:NML:DEL` complex variant was written as
+  `NML`, and a deletion with inserted sequence had an empty subtype. In three test samples, 16 PASS complex variants
+  gained deleted intervals (10 had an empty subtype). Reference depth tables from rule `align_depth` gain these
+  intervals; callable regions are unchanged.
+- Complex variant query traces (`trace_qry`) of passing variants left out unaligned query sequence and aligned segments
+  failing filters, so inserted sequence was visible only in the variant length and sequence. Unaligned sequence is now
+  written as `INS[n]` for every variant, as it was for filtered variants. In a passing variant, an aligned segment
+  failing filters is not part of the structure (as in the reference trace) and is written as inserted sequence, merged
+  with adjacent inserted sequence (e.g. 100 bp unaligned, a 150 bp filtered segment, and 25 bp unaligned are
+  `INS[275]`). Template switch distances (`TS[n]`) were all measured from the left anchor; they are now measured from
+  the end of the previous aligned segment (the left anchor for the first; reference start and end positions for either
+  strand), so a switch after a segment on another chromosome is no longer a difference of positions on two chromosomes.
+  A switch to another chromosome is written `TSCHR[chrom:pos]` (was `TSCHR[chrom-pos]` except before the right anchor).
 - Alignment records with more than one clipping or indel operation at the start of the CIGAR (e.g. `H` followed by
   `S`, `I`, or `D`) failed with "Right-most hard-clip operations must be last", or silently kept operations from the
   end of the alignment (#17). Deletions at either end of an alignment were counted as hard-clipped query bases, which

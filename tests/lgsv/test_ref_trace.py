@@ -1,9 +1,9 @@
-"""Tests for merging reference trace intervals of complex variants."""
+"""Tests for merging and trimming reference trace intervals of complex variants."""
 
 import polars as pl
 import pytest
 
-from pav3.lgsv.struct import REF_TRACE_SCHEMA, merge_ref_trace, ref_trace_str
+from pav3.lgsv.struct import REF_TRACE_SCHEMA, merge_ref_trace, ref_trace_str, trim_ref_trace
 
 COUNTS = {
     'DEL': (0, 0),
@@ -114,3 +114,26 @@ def test_absorbed_counts_from_neighbors():
 
     assert _str(df) == 'TRP[57]'
     assert df.select('depth', 'fwd_count', 'rev_count', 'seg_index').row(0) == (3, 3, 0, [0, 1, 2])
+
+
+@pytest.mark.parametrize('intervals, sv_len, expected', [
+    ((('DEL', 19_620), ('INV', 2_279), ('DEL', 17)), 21_916, 'DEL[19,620]:INV[2,279]'),  # Breakpoint feature
+    ((('DEL', 49), ('INV', 10_000)), 10_000, 'INV[10,000]'),  # Below 50 bp and below 1% of the variant
+    ((('DEL', 50), ('INV', 10_000)), 10_000, 'DEL[50]:INV[10,000]'),  # At least 50 bp
+    ((('DEL', 10), ('DUP', 2)), 1_000, 'DEL[10]'),  # At least 1% of the variant
+    ((('DEL', 9), ('NML', 2), ('INV', 300), ('DEL', 4), ('DUP', 1)), 1_000, 'INV[300]'),  # Repeated from both ends
+    ((('DEL', 300), ('NML', 2), ('INV', 300)), 1_000, 'DEL[300]:NML[2]:INV[300]'),  # Interior intervals are kept
+])
+def test_trim_ends(intervals, sv_len, expected):
+    """Intervals at the ends shorter than 50 bp and 1% of the variant are removed until both ends are kept."""
+    assert _str(trim_ref_trace(_trace(*intervals), sv_len=sv_len)) == expected
+
+
+@pytest.mark.parametrize('intervals', [(('DUP', 2),), (('DEL', 9), ('DUP', 2))])
+def test_trim_whole_trace(intervals):
+    """A trace of only short intervals becomes empty, an insertion site with no reference structure."""
+    df = trim_ref_trace(_trace(*intervals), sv_len=110_000)
+
+    assert df.height == 0
+    assert df.schema == pl.Schema(REF_TRACE_SCHEMA)
+    assert _str(df) == ''

@@ -5,6 +5,8 @@ __all__ = [
     'call_from_align',
     'call_from_interval',
     'call_interval',
+    'is_supported',
+    'support_variant',
     'try_variant',
     'find_optimal_svs'
 ]
@@ -21,7 +23,7 @@ from ..const import DEFAULT_MIN_ANCHOR_SCORE
 from ..io import PlainOrGzFile
 
 from .interval import AnchoredInterval, gap_sum_score, get_segment_table
-from .chain import get_chain_set, get_min_anchor_score
+from .chain import ColinearRanges, get_chain_set, get_min_anchor_score
 from .io import dot_graph_writer
 from .region_kde import VarRegionKde
 from .resources import CallerResources
@@ -77,8 +79,37 @@ def call_from_align(
             .collect()
         )
 
-        # Chain alignment records
+        # Chain alignment records and call variants (before the anchor test)
         chain_set = get_chain_set(df_align, caller_resources, min_anchor_score)
+
+        sv_dict = {
+            interval: call_from_interval(*interval, df_align, df_align_qryref, caller_resources)
+            for interval in chain_set
+        }
+
+        # Records inside a colinear range between the anchors of a supported variant anchor variants inside the range
+        ranges = ColinearRanges(df_align, [interval for interval, variant in sv_dict.items() if is_supported(variant)])
+
+        range_chain_set = get_chain_set(df_align, caller_resources, min_anchor_score, ranges=ranges) - chain_set
+        sv_dict |= {
+            interval: call_from_interval(*interval, df_align, df_align_qryref, caller_resources)
+            for interval in range_chain_set
+        }
+
+        chain_set |= range_chain_set
+
+        # Anchor test
+        sv_dict = {
+            interval: support_variant(variant, ranges.anchor_score(*interval))
+            for interval, variant in sv_dict.items()
+        }
+
+        if caller_resources.verbose:
+            print(
+                f'Query: {qry_id}: range_chains={len(range_chain_set)}, '
+                f'supported={sum(not variant.is_patch for variant in sv_dict.values())} of {len(sv_dict)}',
+                file=caller_resources.log_file, flush=True
+            )
 
         if caller_resources.verbose:
             n_chains = len(chain_set)
@@ -88,14 +119,6 @@ def call_from_align(
             print(
                 f'Query: {qry_id}: chains={n_chains}, max_index_dist={max_chain}',
                 file=caller_resources.log_file, flush=True
-            )
-
-        # Variant candidates
-        sv_dict = dict()  # Key: interval range (tuple), value=SV object
-
-        for start_index, end_index in chain_set:
-            sv_dict[(start_index, end_index)] = call_from_interval(
-                start_index, end_index, df_align, df_align_qryref, caller_resources
             )
 
         # Choose variants along the optimal path
@@ -129,7 +152,6 @@ def call_from_interval(
         df_align: pl.DataFrame,
         df_align_qryref: pl.DataFrame,
         caller_resources: CallerResources,
-        min_sum: float = 0.0,
 ) -> Variant:
     """Call variant from an interval.
 
@@ -140,34 +162,29 @@ def call_from_interval(
     :param df_align_qryref: Query alignment records for one query sequence sorted and indexed in
         query order, query and reference trimmed.
     :param caller_resources: Caller resources.
-    :param min_sum: The sum of the variant score and least anchor score (lesser score of the two anchors) must be
-        greater than this value.
 
-    :returns Variant call. If no variant is called, or the anchors cannot support it, returns a `PatchVariant` object.
+    :returns: Variant call before the anchor test (see :func:`call_interval`).
     """
     return call_interval(
         AnchoredInterval(start_index, end_index, df_align, df_align_qryref, caller_resources),
         caller_resources,
-        min_sum=min_sum,
     )
 
 
 def call_interval(
         interval: AnchoredInterval,
         caller_resources: CallerResources,
-        min_sum: float = 0.0,
 ) -> Variant:
     """Call a variant from an interval.
 
+    The variant is not tested against the score of its anchors (see :func:`support_variant`).
+
     :param interval: Anchored interval.
     :param caller_resources: Caller resources.
-    :param min_sum: The sum of the variant score and least anchor score (lesser score of the two anchors) must be
-        greater than this value.
 
-    :returns Variant call. If no variant is called, or the anchors cannot support it, returns a `PatchVariant` object.
+    :returns: Variant call with the highest score. A `PatchVariant` if the interval is not tried (see
+        :class:`VarRegionKde`), or a `NullVariant` if no variant is found.
     """
-    start_index, end_index = interval.start_index, interval.end_index
-
     if caller_resources.verbose:
         print(
             f'Trying interval: interval=({interval.start_index}, {interval.end_index}), '
@@ -208,19 +225,54 @@ def call_interval(
 
     if caller_resources.verbose:
         print(
-            f'Call ({variant_call.filter}): '
+            f'Call before the anchor test ({variant_call.filter}): '
             f'interval=({interval.start_index}, {interval.end_index}), '
             f'var={variant_call}',
             file=caller_resources.log_file, flush=True
         )
 
-    # Set to Null variant if anchors cannot support the variant call
-    if (
-            variant_call.var_score + variant_call.min_anchor_score < min_sum
-    ):
-        variant_call = PatchVariant(start_index, end_index)
-
     return variant_call
+
+
+def is_supported(
+        variant: Variant,
+        anchor_score: Optional[float] = None,
+) -> bool:
+    """Test whether the anchors of a variant can support it.
+
+    A variant is supported if the sum of its score (negative) and the anchor score is at least 0.
+
+    :param variant: Variant call.
+    :param anchor_score: Score of the anchors supporting the variant. If `None`, the lesser score of the variant's two
+        anchors.
+
+    :returns: `True` if `variant` is a variant call (not a patch or null variant) supported by its anchors.
+    """
+    if variant.is_patch:
+        return False
+
+    if anchor_score is None:
+        anchor_score = variant.min_anchor_score
+
+    return variant.var_score + anchor_score >= 0
+
+
+def support_variant(
+        variant: Variant,
+        anchor_score: Optional[float] = None,
+) -> Variant:
+    """Replace a variant its anchors cannot support with a patch (see :func:`is_supported`).
+
+    :param variant: Variant call.
+    :param anchor_score: Score of the anchors supporting the variant. If `None`, the lesser score of the variant's two
+        anchors.
+
+    :returns: `variant` if the anchors support it, otherwise a `PatchVariant` over the same interval.
+    """
+    if is_supported(variant, anchor_score):
+        return variant
+
+    return PatchVariant(variant.start_index, variant.end_index)
 
 
 def find_optimal_svs(

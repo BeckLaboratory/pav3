@@ -64,7 +64,7 @@ import polars as pl
 from .. import const, schema
 from ..align.remap import ins_link_exprs
 
-from .call import call_interval
+from .call import call_interval, support_variant
 from .interval import RemapInsInterval, anchor_contains
 from .resources import CallerResources
 from .variant import Variant
@@ -275,7 +275,7 @@ def call_remapped_ins(
             caller_resources=caller_resources,
         )
 
-        variant = call_interval(interval, caller_resources)
+        variant = support_variant(call_interval(interval, caller_resources))
 
         ins_index = ins['var_index']
         del_index = [row['var_index'] for row in del_list]

@@ -5,14 +5,17 @@ a potential structural rearrangement.
 """
 
 __all__ = [
+    'ColinearRanges',
     'get_chain_set',
     'can_anchor',
     'can_reach_anchor',
+    'is_colinear',
     'get_min_anchor_score'
 ]
 
+from collections.abc import Iterable
 import polars as pl
-from typing import Any
+from typing import Any, Optional
 
 from ..align.score import ScoreModel
 from ..const import DEFAULT_LG_GAP_SCALE
@@ -23,7 +26,8 @@ from .resources import CallerResources
 def get_chain_set(
         df_align: pl.DataFrame,
         caller_resources: CallerResources,
-        min_anchor_score: float = None,
+        min_anchor_score: float,
+        ranges: Optional['ColinearRanges'] = None,
 ) -> set[tuple[int, int]]:
     """Identify anchors.
 
@@ -33,43 +37,148 @@ def get_chain_set(
     :param df_align: Query alignment records for one query sequence sorted and indexed in query order.
     :param caller_resources: Caller resources.
     :param min_anchor_score: Minimum alignment score for anchors.
+    :param ranges: Colinear ranges. Pairs of records a range supports are anchors with the range's anchor score (see
+        :meth:`ColinearRanges.anchor_score`), and a record and the next one are tested even if the record cannot reach
+        it with its own score if the range supports them. If `None`, records anchor with their own scores.
 
     :returns: A set of anchor intervals.
     """
     chain_set = set()
 
-    start_index = 0
-    last_index = df_align.height
+    rows = df_align.rows(named=True)
+    score_model = caller_resources.score_model
 
-    # Traverse interval setting each position to the left-most anchor candidate.
-    while start_index < last_index:
+    for start_index, start_row in enumerate(rows):
 
         # Skip if anchor did not pass TIG & REF trimming
-        if not df_align[start_index, 'in_qryref']:
-            start_index += 1
+        if not start_row['in_qryref']:
             continue
 
-        start_row = df_align.row(start_index, named=True)
-        end_index = start_index + 1
-
         # Traverse each interval after the start for right-most anchor candidates. Limit search by contig distance
-        while (
-                end_index < last_index and
-                can_reach_anchor(start_row, df_align.row(end_index, named=True), caller_resources.score_model)
-        ):
-            end_row = df_align.row(end_index, named=True)
+        for end_index in range(start_index + 1, len(rows)):
+            end_row = rows[end_index]
+            can_reach = can_reach_anchor(start_row, end_row, score_model)
+
+            if not can_reach and end_index > start_index + 1:
+                break
+
+            anchor_score = ranges.anchor_score(start_index, end_index) if ranges is not None else None
+
+            if not can_reach and anchor_score is None:
+                break
 
             if end_row['in_qryref'] and can_anchor(
-                    start_row, end_row, caller_resources.score_model, min_anchor_score,
-                    gap_scale=caller_resources.pav_params.lg_gap_scale
+                    start_row, end_row, score_model, min_anchor_score,
+                    gap_scale=caller_resources.pav_params.lg_gap_scale,
+                    anchor_score=anchor_score,
             ):
                 chain_set.add((start_index, end_index))
 
-            end_index += 1
-
-        start_index += 1
-
     return chain_set
+
+
+class ColinearRanges:
+    """Colinear ranges of alignment records bordered by the anchors of a supported variant.
+
+    A colinear range is a run of consecutive records in query order where each record follows the previous one
+    colinearly (see :func:`is_colinear`). If records a and b of one colinear range anchor a variant that passes the
+    anchor test with their own scores, the records between them are anchors for variants between records of [a, b],
+    supported by the lesser score of a and b. Records split from one alignment by divergent sequence or small variants
+    are anchored by the records around them, even if they are too short to anchor a large variant on their own.
+    Records failing filters neither border a range nor are anchors by range support (a passing variant does not include
+    them in its structure).
+
+    :param df_align: Query alignment records for one query sequence sorted and indexed in query order.
+    :param anchor_pairs: Pairs of record indexes (start, end) anchoring a variant that passed the anchor test with the
+        records' own scores.
+    """
+
+    def __init__(
+            self,
+            df_align: pl.DataFrame,
+            anchor_pairs: Iterable[tuple[int, int]],
+    ) -> None:
+        """Find the colinear ranges."""
+        rows = df_align.select('chrom', 'pos', 'end', 'is_rev', 'score', 'filter').rows(named=True)
+
+        self._score = [row['score'] for row in rows]
+        self._is_pass = [not row['filter'] for row in rows]
+
+        run_id = [0] * len(rows)
+
+        for index in range(1, len(rows)):
+            run_id[index] = run_id[index - 1] + (not is_colinear(rows[index - 1], rows[index]))
+
+        # Ranges (start, end, support) by record, from the range start up to but not including the range end
+        self._range_list: list[list[tuple[int, int, float]]] = [[] for _ in rows]
+
+        for start_index, end_index in anchor_pairs:
+            if (
+                    end_index - start_index < 2 or run_id[start_index] != run_id[end_index]
+                    or not (self._is_pass[start_index] and self._is_pass[end_index])
+            ):
+                continue
+
+            support = min(self._score[start_index], self._score[end_index])
+
+            for index in range(start_index, end_index):
+                self._range_list[index].append((start_index, end_index, support))
+
+    def anchor_score(self, start_index: int, end_index: int) -> Optional[float]:
+        """Get the anchor score supporting a variant between two records.
+
+        In each range containing both records, a record inside the range scores the larger of its own score and the
+        range's support, and a range end or a record failing filters scores its own score. The anchor score is the
+        lesser of the two records' scores in the range that gives the largest.
+
+        :param start_index: Index of the left record (query order).
+        :param end_index: Index of the right record.
+
+        :returns: The anchor score, or `None` if no range raises it above the lesser of the two records' own scores.
+        """
+        def range_score(index: int, range_start: int, range_end: int, support: float) -> float:
+            if index in (range_start, range_end) or not self._is_pass[index]:
+                return self._score[index]
+
+            return max(self._score[index], support)
+
+        own_score = min(self._score[start_index], self._score[end_index])
+
+        anchor_score = max(
+            (
+                min(range_score(start_index, *range_info), range_score(end_index, *range_info))
+                for range_info in self._range_list[start_index] if end_index <= range_info[1]
+            ),
+            default=own_score
+        )
+
+        return anchor_score if anchor_score > own_score else None
+
+
+def is_colinear(
+        row_a: dict[str, Any],
+        row_b: dict[str, Any],
+) -> bool:
+    """Determine if an alignment record follows another colinearly.
+
+    Both records are on the same chromosome and strand, and `row_b` follows `row_a` in reference order: left to right
+    for a forward query, and right to left for a reverse-complemented query. In that order, `row_b` starts after
+    `row_a` starts and ends after `row_a` ends. Gaps and overlaps between them are allowed, but one record may not
+    contain the other. This is stricter than the colinear test for merging records (:mod:`pav3.align.merge`), which
+    orders records by start position only.
+
+    :param row_a: Alignment record.
+    :param row_b: Alignment record after `row_a` in query order.
+
+    :returns: `True` if `row_b` follows `row_a` colinearly.
+    """
+    if row_a['chrom'] != row_b['chrom'] or row_a['is_rev'] != row_b['is_rev']:
+        return False
+
+    if row_a['is_rev']:
+        return row_b['pos'] < row_a['pos'] and row_b['end'] < row_a['end']
+
+    return row_b['pos'] > row_a['pos'] and row_b['end'] > row_a['end']
 
 
 def can_anchor(
@@ -77,7 +186,8 @@ def can_anchor(
         row_b: dict[str, Any],
         score_model: ScoreModel,
         min_score: float = 100.0,
-        gap_scale: float = DEFAULT_LG_GAP_SCALE
+        gap_scale: float = DEFAULT_LG_GAP_SCALE,
+        anchor_score: Optional[float] = None,
 ) -> bool:
     """Determine if two alignment rows can anchor a rearrangement.
 
@@ -104,6 +214,8 @@ def can_anchor(
     :param min_score: Cannot be an anchor if either anchor's alignment score is less than this value.
     :param gap_scale: Scale gap score by this factor. A value of less than 1 reduces the gap penalty (e.g. 0.5 halves
         it), and a value greater than 1 increases the gap penalty (e.g. 2.0 doubles it).
+    :param anchor_score: Score of the anchors (see :meth:`ColinearRanges.anchor_score`). If `None`, the lesser of the
+        two rows' alignment scores.
 
     :returns: `True` if rows are collinear in query and reference space.
 
@@ -118,7 +230,8 @@ def can_anchor(
     if is_rev != row_b['is_rev']:
         return False
 
-    anchor_score = min([row_a['score'], row_b['score']])
+    if anchor_score is None:
+        anchor_score = min([row_a['score'], row_b['score']])
 
     if anchor_score < min_score:
         return False

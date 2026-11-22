@@ -5,6 +5,7 @@ __all__ = [
     'merge_ref_trace',
     'qry_trace_str',
     'ref_trace_str',
+    'trim_ref_trace',
 ]
 
 import itertools
@@ -13,7 +14,12 @@ from typing import Optional
 import polars as pl
 
 from ..align.tables import align_depth_table
-from ..const import DEFAULT_LG_TRACE_MERGE_LEN, DEFAULT_LG_TRACE_MERGE_PROP
+from ..const import (
+    DEFAULT_LG_TRACE_MERGE_LEN,
+    DEFAULT_LG_TRACE_MERGE_PROP,
+    DEFAULT_LG_TRACE_TRIM_LEN,
+    DEFAULT_LG_TRACE_TRIM_PROP,
+)
 
 from .interval import AnchoredInterval
 
@@ -28,6 +34,11 @@ REF_TRACE_SCHEMA = {
     'type': pl.String,
 }
 """Schema for reference trace tables."""
+
+
+def _is_structure() -> pl.Expr:
+    """Segments in the structure of a passing variant: the anchors and aligned segments passing filters."""
+    return pl.col('is_anchor') | (pl.col('filter_pass') & pl.col('is_aligned'))
 
 
 def get_ref_trace(
@@ -45,7 +56,8 @@ def get_ref_trace(
     insertions). In these cases, an empty table is returned.
 
     Adjacent intervals of the same type are merged, and short intervals between two neighbors of the same type are
-    absorbed into them (see :func:`merge_ref_trace`).
+    absorbed into them (see :func:`merge_ref_trace`). Short intervals at the ends of the trace are then removed (see
+    :func:`trim_ref_trace`).
 
     :param interval: Interval to generate a reference trace for.
     :param df_ref_fai: Reference FASTA index table.
@@ -53,9 +65,9 @@ def get_ref_trace(
         otherwise, they are retained and the full erroneous CSV structure is reported as a filtered variant. If `None`,
         the variant is assumed to pass if both anchors are not filtered.
     :param varlen: Variant length (query bases between the anchors plus bases duplicated at the variant site for a
-        complex variant). Short intervals are absorbed relative to the larger of this length and the reference bases
-        the trace spans, which measures variants that are mostly deleted reference bases. If `None`, only the
-        reference span is used.
+        complex variant). Short intervals are absorbed and trimmed relative to the larger of this length and the
+        reference bases the trace spans, which measures variants that are mostly deleted reference bases. If `None`,
+        only the reference span is used.
 
     :returns: A reference trace table. Has no rows if there is no reference context at the SV site.
     """
@@ -68,7 +80,7 @@ def get_ref_trace(
         raise ValueError(f'Interval must have exactly two anchors, got {interval.n_anchor}')
 
     if is_pass:
-        df_segment = df_segment.filter(pl.col('is_anchor') | (pl.col('filter_pass') & pl.col('is_aligned')))
+        df_segment = df_segment.filter(_is_structure())
 
     # Set local template switch boundaries
     # Distance from reference positions (pos & end) must be no more half of:
@@ -219,13 +231,12 @@ def get_ref_trace(
         .select(REF_TRACE_SCHEMA.keys())
     )
 
-    if df_ref_trace.height < 2:
+    if df_ref_trace.height == 0:
         return df_ref_trace
 
-    return merge_ref_trace(
-        df_ref_trace,
-        sv_len=max(varlen or 0, df_ref_trace[-1, 'end'] - df_ref_trace[0, 'pos']),
-    )
+    sv_len = max(varlen or 0, df_ref_trace[-1, 'end'] - df_ref_trace[0, 'pos'])
+
+    return trim_ref_trace(merge_ref_trace(df_ref_trace, sv_len=sv_len), sv_len=sv_len)
 
 
 def merge_ref_trace(
@@ -307,16 +318,61 @@ def merge_ref_trace(
     return pl.DataFrame(row_list, schema=df_ref_trace.schema)
 
 
+def trim_ref_trace(
+        df_ref_trace: pl.DataFrame,
+        sv_len: int,
+        min_len: int = DEFAULT_LG_TRACE_TRIM_LEN,
+        min_prop: float = DEFAULT_LG_TRACE_TRIM_PROP,
+) -> pl.DataFrame:
+    """Remove short intervals from the ends of a reference trace.
+
+    Short intervals at the ends of the trace are breakpoint features where a segment meets an anchor, for example the
+    17 deleted bases in "DEL[19,620]:INV[2,279]:DEL[17]", not part of the variant structure. Intervals before the first
+    and after the last interval that is at least `min_len` or at least `min_prop` of `sv_len` long are removed. A trace
+    of only short intervals, such as "DUP[2]" at an insertion site, becomes empty.
+
+    :param df_ref_trace: Reference trace table sorted by reference position (see `REF_TRACE_SCHEMA`).
+    :param sv_len: Variant length that `min_prop` is relative to.
+    :param min_len: Keep intervals at least this long.
+    :param min_prop: Keep intervals at least this proportion of `sv_len` long.
+
+    :returns: Reference trace table without short intervals at its ends.
+    """
+    min_keep = min(min_len, min_prop * sv_len)
+
+    keep_list = [
+        index for index, length in enumerate((df_ref_trace['end'] - df_ref_trace['pos']).to_list())
+        if length >= min_keep
+    ]
+
+    if not keep_list:
+        return df_ref_trace.clear()
+
+    return df_ref_trace.slice(keep_list[0], keep_list[-1] - keep_list[0] + 1)
+
+
 def qry_trace_str(
         df_segment: pl.DataFrame,
         is_pass: Optional[bool] = None,
 ) -> str:
     """Get a string representing the query path through template switches, duplicated regions, and insertions.
 
+    Query segments between the anchors are written in reference orientation (query order, or reverse query order if
+    the anchors are reverse-complemented):
+
+    * An aligned segment is a template switch to the segment followed by the reference bases it copies,
+      "TS[n(strand)]:DUP[ref_len-qry_len(strand)]". The switch distance n is from the end of the previous aligned
+      segment on the reference (the left anchor for the first) to the start of this segment, using reference start and
+      end positions for either strand. A switch to another chromosome is "TSCHR[chrom:pos(strand)]".
+    * Query bases between aligned segments are inserted sequence, "INS[len(.)]".
+
+    The trace ends with the template switch to the right anchor.
+
     :param df_segment: Segment table.
-    :param is_pass: Variant passed filters. If True, poor alignment segments are removed from the variant call,
-        otherwise, they are retained and the full erroneous CSV structure is reported as a filtered variant. If
-        `None`, the variant is assumed to pass if both anchors are not filtered.
+    :param is_pass: Variant passed filters. If True, aligned segments failing filters are not part of the variant
+        structure (as in the reference trace): their query bases are written as inserted sequence, merged with adjacent
+        inserted sequence. If False, the full structure is written, including aligned segments failing filters. If
+        `None`, the variant is assumed to pass if both anchors pass filters.
 
     :returns: Query trace string.
     """
@@ -327,7 +383,7 @@ def qry_trace_str(
         is_pass = df_segment.filter(pl.col('is_anchor')).select(pl.col('filter_pass').all()).item()
 
     if is_pass:
-        df_segment = df_segment.filter(pl.col('is_anchor') | (pl.col('filter_pass') & pl.col('is_aligned')))
+        df_segment = df_segment.with_columns(_is_structure().fill_null(False).alias('is_aligned'))
 
     df_segment = (
         df_segment
@@ -358,31 +414,30 @@ def qry_trace_str(
     # Make structure table
     row = df_segment.row(0, named=True)
     last_chrom = row['chrom']
-    last_pos = row['end']
+    last_end = row['end']
 
     struct_list = []
+    ins_len = 0
 
-    for row in df_segment.filter(~ pl.col('is_anchor')).iter_rows(named=True):
-        if row['is_aligned']:
+    for row in df_segment[1:].iter_rows(named=True):
+        if not row['is_aligned']:
+            ins_len += row['len_qry']
+            continue
 
-            if row['chrom'] != last_chrom:
-                last_chrom = row['chrom']
-                struct_list.append(f'TSCHR[{last_chrom}-{row["pos"]:,}({row["strand"]})]')
-            else:
-                struct_list.append(f'TS[{row["pos"] - last_pos:,}({row["strand"]})]')
+        if ins_len > 0:
+            struct_list.append(f'INS[{ins_len:,}(.)]')
+            ins_len = 0
 
+        if row['chrom'] != last_chrom:
+            struct_list.append(f'TSCHR[{row["chrom"]}:{row["pos"]:,}({row["strand"]})]')
+        else:
+            struct_list.append(f'TS[{row["pos"] - last_end:,}({row["strand"]})]')
+
+        if not row['is_anchor']:
             struct_list.append(f'DUP[{row["len_ref"]:,}-{row["len_qry"]:,}({row["strand"]})]')
 
-        else:
-            struct_list.append(f'INS[{row["len_qry"]:,}({row["strand"]})]')
-
-    row = df_segment.row(-1, named=True)
-
-    if row['chrom'] != last_chrom:
         last_chrom = row['chrom']
-        struct_list.append(f'TSCHR[{last_chrom}:{row["pos"]:,}({row["strand"]})]')
-    else:
-        struct_list.append(f'TS[{row["pos"] - last_pos:,}({row["strand"]})]')
+        last_end = row['end']
 
     return ':'.join(struct_list)
 
