@@ -25,6 +25,16 @@ https://common-changelog.org/
 ## Unreleased
 
 ### Changed
+- **Breaking:** The inversion, duplication, and complex variant track (`sv_invdupcpx`) is split into an inversion and
+  duplication track (`sv_invdup`) and a complex variant track (`sv_cpx`), so a duplication derived from a complex
+  variant and the complex variant's segment are not two records in one track. The inversion and duplication track
+  shows every inversion and duplication, including those derived from complex variants (faded as filtered, with the
+  complex variant in `derived`). Rules `tracks_var_invdup` and `tracks_var_cpx` replace `tracks_var_invdupcpx`.
+- Complex variant tracks draw inserted sequence (`CPX_INS`) like an insertion call: a 1 bp thick line at the
+  breakpoint and thin lines adding up to the inserted length. Aligned segments failing alignment filters in a complex
+  variant whose anchors pass are drawn as inserted sequence, matching the variant structure (`trace_qry`), with the
+  aligned location and alignment filters in `cpxInfo`. Segments are numbered from 1 to the number of segments between
+  the anchors and report their own length (`varLen`).
 - Unaligned query sequence between alignment records (at least 50 bp outside every untrimmed record, after merging)
   is mapped to the reference with the reference minimap2 index and added to the untrimmed alignment table before
   query trimming (new parameter `align_remap`, on by default). The new records are query- and reference-trimmed with
@@ -179,6 +189,25 @@ https://common-changelog.org/
 - `pav3.aligner`: a pairwise aligner (`PAVAligner`) that scores alignments with PAV's affine score model, including
   models with any number of affine gap pieces. Global, query-global, and local modes return alignment table-compatible
   records. Adds the `numba` dependency.
+- Track of gap-filled loci for each assembly (`tracks/align/tracks_align_fill_{asm_name}.bb`, rule
+  `tracks_align_fill`): regions of merged alignment records aligned by PAV across a gap between aligner records
+  (`align_merge_filled_loci.parquet`). Loci are colored by haplotype like alignment records, slightly dimmed if not
+  complete in query-reference-trimmed alignments, and dimmed to the color of filtered records if not complete in
+  query-trimmed alignments.
+- Track of remapped insertion records for each assembly with `ins_remap`
+  (`tracks/align/tracks_align_insremap_{asm_name}.bb`, rule `tracks_align_insremap`), with the ID of the call each
+  record belongs to (`callId`, the insertion or the large variant call replacing it, which inner variants of the
+  record list in `inner`).
+- Complex variant structure tracks for each haplotype (`sv_cpxstructpass` and `sv_cpxstructfail`, rule
+  `tracks_var_cpxstruct`): a heatmap of the reference trace (the elements of `varsubtype`) colored by structure and
+  copy number (light red: DEL, gray: NML, blue: DUP, green: INV, purple: MIX; darker for more copies, up to four).
+  Adjacent intervals with the same color are joined, and copy numbers of four or more are joined into a range (e.g.
+  "MIX 4-6x"). Meant to be displayed in dense mode.
+- Alignment tracks report how each record was produced (`alignSource`: `ALIGNER`, `MERGE`, `UNALIGNED`, or `INS`),
+  and the record name includes it for records not from the aligner.
+- Variant tracks report the source of the variant index (`varIdxSrc`, e.g. `inner_insdel` for variants called on
+  remapped insertion records), the reference region a complex variant sequence replaces (`seqRefRegion`), and tandem
+  duplicated loci (`,TD` after the strand in `dup`).
 
 ### Removed
 - **Breaking:** Reference trace smoothing for complex variants (parameter `lg_smooth_segments`). Complex variant
@@ -189,6 +218,16 @@ https://common-changelog.org/
   merging now handles the noisy alignments smoothing was meant for.
 
 ### Fixed
+- Complex variant tracks drew inserted sequence at the far end of the previous segment, usually an anchor, instead of
+  at the breakpoint. Markers were a median of 27-37 kbp from the variant, and 1.7-3.4 Mbp for complex variants called
+  over remapped insertions, whose anchors are the two halves of one alignment record.
+- Duplications derived from overlapping complex variant anchors (`DUP:TANDEM`) were in no track.
+- Empty BED fields, such as the filter of a passing record, reached BigBed tracks as `""`.
+- Alignment tracks with a `hap` configuration filter read the tables of every haplotype of the assembly.
+- Alignment tracks no longer list fields that alignment tables do not have (`alignScoreMm`, `alignScoreMmProp`, and
+  `anchorProp`).
+- The variant index field of variant tracks is unsigned (`varIndex`), matching the variant tables.
+- Complex variant records with no reference context showed an empty subtype instead of `.` in tracks.
 - Complex variant reference traces lost every deleted interval on a chromosome whose first alignment record starts at
   position 0 (common with T2T references): the depth table built with a FASTA index (`align_depth_table`) dropped all
   depth-0 intervals of such a chromosome instead of only the leading one. A `DEL:NML:DEL` complex variant was written as

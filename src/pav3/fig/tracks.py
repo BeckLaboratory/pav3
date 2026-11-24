@@ -2,12 +2,20 @@
 
 __all__ = [
     'TRACK_RESOURCE',
+    'ALIGN_EXCLUDED_FIELDS',
+    'VARIANT_EXCLUDED_FIELDS',
     'call_hap_insdelsnv',
-    'call_hap_invdupcpx',
+    'call_hap_invdup',
+    'call_hap_cpx',
+    'call_hap_cpx_struct',
+    'cpx_struct_table',
     'align',
+    'align_filled',
+    'align_ins_remap',
+    'get_track_desc_align',
+    'rotate_map',
     'set_default_as_types',
     'write_track_bed',
-
 ]
 
 from collections.abc import (
@@ -21,12 +29,14 @@ import re
 from typing import Optional
 
 import polars as pl
-import polars.selectors as cs
 
 from . import const as fig_const
 from . import util as fig_util
 from ..call import expr
+from ..call import integrate as call_integrate
+from ..call import util as call_util
 
+from .. import const
 from .. import schema
 from .. import util
 
@@ -48,7 +58,38 @@ ITEM_RGB_FIELDS: frozenset[str] = frozenset({'color'})
 
 ALIGN_TRACK_TABLE_FILENAME = 'alignment_track_fields.tsv'
 
+ALIGN_FILL_TRACK_TABLE_FILENAME = 'align_fill_track_fields.tsv'
+
+ALIGN_INSREMAP_TRACK_TABLE_FILENAME = 'align_insremap_track_fields.tsv'
+"""Fields of the remapped insertion track added to the alignment track fields."""
+
 VAR_TRACK_TABLE_FILENAME = 'variant_track_fields.tsv'
+
+CPX_STRUCT_TRACK_TABLE_FILENAME = 'cpx_struct_track_fields.tsv'
+
+ALIGN_EXCLUDED_FIELDS: frozenset[str] = frozenset({
+    'qry_id', 'qry_pos', 'qry_end',  # Formatted into "qry_region"
+    'is_rev',  # Formatted into "strand"
+    'align_ops',
+})
+"""Alignment table columns (:const:`pav3.schema.ALIGN`) left out of alignment tracks."""
+
+VARIANT_EXCLUDED_FIELDS: frozenset[str] = frozenset({
+    'qry_id', 'qry_pos', 'qry_end',  # Formatted into "qry_region"
+    'qry_rev',  # Variant track records are unstranded
+    'outer_ref', 'outer_qry',  # Formatted into "inv_outer"
+    'seq_ref_pos', 'seq_ref_end',  # Formatted into "seq_ref_region"
+    'seq',
+})
+"""Variant table columns (:const:`pav3.schema.VARIANT`) left out of variant tracks."""
+
+ALIGNMENT_SOURCE_LABEL: dict[int, str] = {
+    const.ALIGNMENT_SOURCE_ALIGNER: 'ALIGNER',
+    const.ALIGNMENT_SOURCE_MERGE: 'MERGE',
+    const.ALIGNMENT_SOURCE_UNALIGNED: 'UNALIGNED',
+    const.ALIGNMENT_SOURCE_INS: 'INS',
+}
+"""Alignment track labels for "alignment_source" values."""
 
 TRIM_DESC = {
     'none': 'None',
@@ -71,7 +112,9 @@ VARTYPE_FMT = {
     'cpx': 'CPX',
     'inv': 'INV',
     'dup': 'DUP',
-    'invdupcpx': 'INV/DUP/CPX',
+    'invdup': 'INV/DUP',
+    'cpxstructpass': 'CPX structure, PASS',
+    'cpxstructfail': 'CPX structure, filtered',
 }
 
 
@@ -105,7 +148,10 @@ def write_track_bed(
             if df_chunk.height == 0:
                 continue
 
-            df_chunk.write_csv(out_file, separator='\t', include_header=False)
+            # Fields are written as-is: "bedToBigBed -tab" does not parse quotes, so a quoted value (Polars quotes
+            # empty strings by default) reaches the BigBed with the quote characters. Tabs and line breaks are
+            # stripped from string fields (`set_default_as_types`).
+            df_chunk.write_csv(out_file, separator='\t', include_header=False, quote_style='never')
 
             n_record += df_chunk.height
 
@@ -140,25 +186,14 @@ def call_hap_insdelsnv(
 
     :return: Tuple of an iterator over per-chromosome variant LazyFrames and AS file lines.
     """
-    if isinstance(df_fai, pl.DataFrame):
-        df_fai = df_fai.lazy()
-
-    asm_name = asm_name if (asm_name := callset_def.get('asm_name', '').strip()) else 'Unknown'
-    hap = hap if (hap := callset_def.get('hap', '').strip()) else 'Unknown'
-    vartype = (vartype if (vartype := callset_def.get('vartype', '').strip()) else 'unknown').lower()
-    varclass = (varclass if (varclass := callset_def.get('varclass', '').strip()) else 'svindel').lower()
-
-    track_desc_short = f'PAVCallHap{asm_name}{hap}{varclass.capitalize()}{vartype.capitalize()}'
-    track_desc_long = f'PAV Call Hap ({asm_name}-{hap}: {VARCLASS_FMT[varclass]} {VARTYPE_FMT[vartype]})'
+    asm_name, hap, varclass, vartype = _callset_desc(callset_def, 'svindel')
+    df_fai = _chrom_len_table(df_fai)
 
     df_as = _read_df_as(VAR_TRACK_TABLE_FILENAME, field_path)
     color_table = _read_var_color_table()
 
     # Read callset
-    callset_path = Path(p) if (p := callset_def.get('callset_path', None)) is not None else None
-
-    if callset_path is None or not callset_path.is_file():
-        raise FileNotFoundError(f'Callset file not found: {callset_path}')
+    callset_path = _callset_path(callset_def, 'callset_path')
 
     # Format table
     filter_list = []
@@ -175,12 +210,7 @@ def call_hap_insdelsnv(
         .filter(*filter_list)
         .with_columns((pl.col('filter').list.len() == 0).alias('_is_pass'))
         .join(color_table, on=['vartype', '_is_pass'], how='left')
-        .join(
-            df_fai.select(
-                'chrom', pl.col('len').alias('_chrom_len')
-            ),
-            on='chrom', how='left',
-        )
+        .join(df_fai, on='chrom', how='left')
     )
 
     # Add standard fields
@@ -198,79 +228,37 @@ def call_hap_insdelsnv(
 
     df = df.drop(
         '_is_pass', '_chrom_len',
-        'qry_id', 'qry_pos', 'qry_end', 'qry_rev',
         strict=False,
     )
 
-    # Check columns
-    col_set = set(df.collect_schema().names())
-
-    if (missing_cols := set(df_as.filter('required').select('field').to_series()) - col_set):
-        n = len(missing_cols)
-        missing_cols = ', '.join(sorted(missing_cols)[:3]) + ('...' if n > 0 else '')
-
-        raise ValueError(f'Missing {n} columns in alignment track definition: {missing_cols}')
-
-    df_as = df_as.filter(
-        pl.col('field').is_in(col_set)
-    )
-
-    chunk_iter = _chrom_chunks(df, df_as, _chrom_list(callset_path))
-
-    # AS file lines
-    as_lines = [
-        f'table {track_desc_short}',
-        f'"{track_desc_long}"',
-        '('
-    ] + [
-        '{type} {name}; "{desc}"'.format(**row)
-        for row in df_as.iter_rows(named=True)
-    ] + [
-        ')'
-    ]
-
-    return chunk_iter, as_lines
+    return _var_track(df, df_as, asm_name, hap, varclass, vartype, _chrom_list(callset_path))
 
 
-def call_hap_invdupcpx(
+def call_hap_invdup(
         callset_def: dict[str, str | Path],
-        df_fai: pl.LazyFrame | pl.DataFrame,
         field_path: Optional[Path | str] = None,
 ) -> tuple[Iterator[pl.LazyFrame], list[str]]:
-    """Create a track of inversion, duplication, and complex variant calls.
+    """Create a track of inversion and duplication calls.
+
+    Every inversion and duplication is drawn, including those derived from other variants ("derived"), which are drawn
+    in the lighter color of filtered variants. Duplications and inversions derived from complex variants are in this
+    track, and the complex variants are in a separate track (`call_hap_cpx`).
 
     See `call_hap_insdelsnv` for why the track is chunked by chromosome.
 
-    :param callset_def: Callset definition.
-    :param df_fai: Reference table with "chrom" and "len" columns.
+    :param callset_def: Callset definition with keys "callset_path_inv" and "callset_path_dup".
     :param field_path: Path to field table describing track fields.
 
     :return: Tuple of an iterator over per-chromosome variant LazyFrames and AS file lines.
     """
-    if isinstance(df_fai, pl.DataFrame):
-        df_fai = df_fai.lazy()
-
-    asm_name = asm_name if (asm_name := callset_def.get('asm_name', '').strip()) else 'Unknown'
-    hap = hap if (hap := callset_def.get('hap', '').strip()) else 'Unknown'
-    vartype = (vartype if (vartype := callset_def.get('vartype', '').strip()) else 'unknown').lower()
-    varclass = (varclass if (varclass := callset_def.get('varclass', '').strip()) else 'invdupcpx').lower()
-
-    track_desc_short = f'PAVCallHap{asm_name}{hap}{varclass.capitalize()}{vartype.capitalize()}'
-    track_desc_long = f'PAV Call Hap ({asm_name}-{hap}: {VARCLASS_FMT[varclass]} {VARTYPE_FMT[vartype]})'
+    asm_name, hap, varclass, vartype = _callset_desc(callset_def, 'sv', 'invdup')
 
     df_as = _read_df_as(VAR_TRACK_TABLE_FILENAME, field_path)
     color_table = _read_var_color_table()
 
-    # Read callset
-    callset_path = {}
+    callset_path = {key: _callset_path(callset_def, f'callset_path_{key}') for key in ('inv', 'dup')}
 
-    for key in ('inv', 'dup', 'cpx', 'segment'):
-        callset_path[key] = Path(p) if (p := callset_def.get(f'callset_path_{key}', None)) is not None else None
-
-        if callset_path[key] is None or not callset_path[key].is_file():
-            raise FileNotFoundError(f'Callset file not found for {key}: {callset_path[key]}')
-
-    # Read tables, initial formatting
+    # Inversions: thick inner coordinates, thin outer coordinates
     df_inv = (
         pl.scan_parquet(callset_path['inv'])
         .with_columns(
@@ -296,15 +284,75 @@ def call_hap_invdupcpx(
             ).alias('inv_outer'),
             pl.col('pos').alias('pos_thick'),
             pl.col('end').alias('end_thick'),
-            pl.col('outer_ref').struct.field('pos').alias('pos'),
-            pl.col('outer_ref').struct.field('end').alias('end'),
+            pl.col('outer_ref').struct.field('pos').fill_null(pl.col('pos')).alias('pos'),
+            pl.col('outer_ref').struct.field('end').fill_null(pl.col('end')).alias('end'),
             pl.col('align_gap').cast(pl.String),
         )
     )
 
+    df_dup = pl.scan_parquet(callset_path['dup'])
+
+    df = (
+        pl.concat([df_inv, df_dup], how='diagonal')
+        .with_columns(
+            (pl.col('filter').list.len() == 0).alias('_is_pass'),
+            pl.col('pos_thick').fill_null(pl.col('pos')),
+            pl.col('end_thick').fill_null(pl.col('end')),
+        )
+        .join(color_table, on=['vartype', '_is_pass'], how='left')
+    )
+
+    df = df.with_columns(*_var_fields(df, asm_name, hap))
+
+    return _var_track(
+        df, df_as, asm_name, hap, varclass, vartype,
+        _chrom_list(*callset_path.values())
+    )
+
+
+def call_hap_cpx(
+        callset_def: dict[str, str | Path],
+        df_fai: pl.LazyFrame | pl.DataFrame,
+        field_path: Optional[Path | str] = None,
+) -> tuple[Iterator[pl.LazyFrame], list[str]]:
+    """Create a track of complex variant calls and their segments.
+
+    Each complex variant is drawn with a thick line over the reference region between its anchors and thin lines
+    extending it to the variant length. Each segment between the anchors is drawn as its own record:
+
+        * Aligned segments in the variant structure are drawn over the reference region they are aligned to
+          ("CPX_DUP", or "CPX_INVDUP" if inverted relative to the complex variant).
+        * Inserted sequence ("CPX_INS") is drawn like an insertion call: a 1 bp thick line at the breakpoint and thin
+          lines on either side adding up to the inserted length. The breakpoint is the reference position where the
+          previous segment in the structure ends on the query. Inserted sequence is an unaligned segment, or an aligned
+          segment failing alignment filters if the complex variant's anchors pass (the variant structure excludes
+          these segments, see :func:`pav3.lgsv.struct.qry_trace_str`).
+
+    Segments are drawn in the color of the complex variant's filter. Duplications and inversions derived from complex
+    variants are in the inversion and duplication track (`call_hap_invdup`).
+
+    See `call_hap_insdelsnv` for why the track is chunked by chromosome.
+
+    :param callset_def: Callset definition with keys "callset_path_cpx" and "callset_path_segment".
+    :param df_fai: Reference table with "chrom" and "len" columns.
+    :param field_path: Path to field table describing track fields.
+
+    :return: Tuple of an iterator over per-chromosome variant LazyFrames and AS file lines.
+    """
+    asm_name, hap, varclass, vartype = _callset_desc(callset_def, 'sv', 'cpx')
+    df_fai = _chrom_len_table(df_fai)
+
+    df_as = _read_df_as(VAR_TRACK_TABLE_FILENAME, field_path)
+    color_table = _read_var_color_table()
+
+    callset_path = {key: _callset_path(callset_def, f'callset_path_{key}') for key in ('cpx', 'segment')}
+
+    df_cpx_src = pl.scan_parquet(callset_path['cpx'])
+
+    # Complex variants: thick reference region, thin lines extending to the variant length
     df_cpx = (
-        pl.scan_parquet(callset_path['cpx'])
-        .join(df_fai.select('chrom', pl.col('len').alias('_chrom_len')), on='chrom', how='left',)
+        df_cpx_src
+        .join(df_fai, on='chrom', how='left')
         .with_columns(
             pl.col('pos').alias('pos_thick'),
             pl.col('end').alias('end_thick'),
@@ -320,152 +368,175 @@ def call_hap_invdupcpx(
         .drop('_chrom_len')
     )
 
-    df_seg = pl.scan_parquet(callset_path['segment'])
-
-    df_seg = (
-        df_seg
-        .drop('filter')
-        .join(
-            df_cpx.select(
-                'var_index',
-                pl.col('qry_rev').alias('_cpx_is_rev'),
-                pl.col('filter')
-            ),
-            on='var_index', how='left'
-        )
-        .join(
-            (
-                df_seg
-                .group_by('var_index')
-                .agg(pl.col('seg_index').max().alias('_n_seg'))
-            ),
-            on='var_index', how='left'
-        )
-        .filter(pl.col('_cpx_is_rev').is_not_null())  # Only CPX segments, drop INV segments
-        .sort(['var_index', 'seg_index'])
-        .with_columns(
-            pl.col('pos').fill_null(strategy='forward').alias('_pos_fwd'),
-            pl.col('pos').fill_null(strategy='backward').alias('_pos_bak'),
-            pl.col('chrom').fill_null(strategy='forward').alias('_chrom_fwd'),
-            pl.col('chrom').fill_null(strategy='backward').alias('_chrom_bak'),
-        )
-        .with_columns(
-            pl.col('pos').fill_null(
-                pl.when(pl.col('_cpx_is_rev'))
-                .then('_pos_bak')
-                .otherwise('_pos_fwd')
-            ),
-            pl.col('chrom').fill_null(
-                pl.when(pl.col('_cpx_is_rev'))
-                .then('_chrom_bak')
-                .otherwise('_chrom_fwd')
-            ),
-            (pl.col('is_rev') ^ pl.col('_cpx_is_rev')).alias('is_rev'),
-        )
-        .filter(~ pl.col('is_anchor'))
-        .select(
-            'chrom', 'pos',
-            pl.col('end').fill_null(pl.col('pos') + 1).alias('end'),
-            (
-                pl.when(~ pl.col('is_aligned'))
-                .then(pl.lit('CPX_INS'))
-                .when(pl.col('is_rev'))
-                .then(pl.lit('CPX_INVDUP'))
-                .otherwise(pl.lit('CPX_DUP'))
-                .alias('vartype')
-            ),
-            pl.concat_str('id', pl.lit(':'), 'seg_index').alias('id'),
-            'qry_id', 'qry_pos', 'qry_end',
-            'filter',
-            (
-                pl.when(pl.col('align_index').is_not_null())
-                .then(pl.concat_list('align_index'))
-                .otherwise(pl.lit([]))
-            ).alias('align_source'),
-            pl.concat_str(
-                pl.lit('Segment '), pl.col('seg_index') + 1, pl.lit('/'), '_n_seg',
-                pl.lit(', len_ref='), 'len_ref', pl.lit(', len_qry='), 'len_qry',
-            ).alias('cpx_info'),
-            'var_index'
-        )
-        .with_columns(
-            pl.col('pos').alias('pos_thick'),
-            pl.col('end').alias('end_thick'),
-        )
-    )
-
-    df_dup = (
-        pl.scan_parquet(callset_path['dup']).with_row_index('_index')
-        .join(df_cpx, left_on='derived', right_on='id', how='anti')
-    )
-
-    # Concat tables
     df = (
         pl.concat(
             [
-                df_inv,
                 df_cpx,
-                df_dup,
-                (
-                    df_seg
-                    .join(
-                        df_cpx, on='var_index', how='left'
-                    )
-                    .drop(
-                        cs.ends_with('_right'),
-                        'seg', 'dup', 'trace_ref', 'trace_qry', 'hom_ref', 'hom_qry', 'seq'
-                    )
-                ),
+                _cpx_segments(pl.scan_parquet(callset_path['segment']), df_cpx_src, df_fai),
             ],
             how='diagonal',
         )
         .with_columns(
             (pl.col('filter').list.len() == 0).alias('_is_pass'),
-            pl.col('pos_thick').fill_null(pl.col('pos')),
-            pl.col('end_thick').fill_null(pl.col('end')),
         )
         .join(color_table, on=['vartype', '_is_pass'], how='left')
     )
 
+    df = df.with_columns(*_var_fields(df, asm_name, hap))
+
+    return _var_track(
+        df, df_as, asm_name, hap, varclass, vartype,
+        _chrom_list(*callset_path.values())
+    )
+
+
+def call_hap_cpx_struct(
+        callset_def: dict[str, str | Path],
+        is_pass: bool,
+        field_path: Optional[Path | str] = None,
+) -> tuple[Iterator[pl.LazyFrame], list[str]]:
+    """Create a track of the reference structure of complex variants.
+
+    Each record is an interval of the complex variant's reference trace (the elements of "varsubtype") colored by its
+    structure type and copy number:
+
+        * DEL: Deleted (no copies), light red.
+        * NML: Normal (one forward copy), light gray.
+        * DUP: Duplicated (forward copies), blue.
+        * INV: Inverted (reverse copies and at most one forward copy), green.
+        * MIX: Mixed (reverse copies and more than one forward copy), purple.
+
+    DUP, INV, and MIX are darker for more copies, from one copy to :const:`pav3.fig.const.CPX_STRUCT_MAX_LEVEL` or more
+    copies. Adjacent intervals of a variant with the same type and color are joined into one record. Intervals at the
+    darkest color are joined across copy numbers, and the record is labeled with the range (e.g. "MIX 4-6x").
+
+    The track is meant to be displayed in dense mode. Complex variants with no reference context (empty "varsubtype")
+    have no records.
+
+    :param callset_def: Callset definition with keys "callset_path_cpx" and "callset_path_ref_trace".
+    :param is_pass: If True, the track has complex variants passing filters. If False, it has filtered complex
+        variants.
+    :param field_path: Path to field table describing track fields.
+
+    :return: Tuple of an iterator over per-chromosome LazyFrames and AS file lines.
+    """
+    asm_name, hap, varclass, vartype = _callset_desc(
+        callset_def, 'sv', 'cpxstructpass' if is_pass else 'cpxstructfail'
+    )
+
+    df_as = _read_df_as(CPX_STRUCT_TRACK_TABLE_FILENAME, field_path)
+
+    callset_path = {key: _callset_path(callset_def, f'callset_path_{key}') for key in ('cpx', 'ref_trace')}
+
+    df = cpx_struct_table(
+        pl.scan_parquet(callset_path['ref_trace']),
+        pl.scan_parquet(callset_path['cpx']),
+        is_pass=is_pass,
+    ).with_columns(
+        pl.lit(asm_name).alias('asm_name'),
+        pl.lit(hap).alias('hap'),
+    )
+
+    return _var_track(df, df_as, asm_name, hap, varclass, vartype, _chrom_list(callset_path['ref_trace']))
+
+
+def cpx_struct_table(
+        df_ref_trace: pl.LazyFrame,
+        df_cpx: pl.LazyFrame,
+        is_pass: Optional[bool] = None,
+) -> pl.LazyFrame:
+    """Get complex variant structure track records from reference trace intervals.
+
+    See `call_hap_cpx_struct`.
+
+    :param df_ref_trace: Reference trace table (:const:`pav3.lgsv.struct.REF_TRACE_SCHEMA` with "var_index").
+    :param df_cpx: Complex variant table ("var_index", "id", "filter", and "varsubtype").
+    :param is_pass: Complex variants passing filters if True, filtered complex variants if False, or all if None.
+
+    :return: Track records (before AS field selection).
+    """
+    max_level = fig_const.CPX_STRUCT_MAX_LEVEL
+
     df = (
-        df.with_columns(
-            *_var_fields(df, asm_name, hap)
+        df_ref_trace
+        .drop('id', 'filter', 'varsubtype', strict=False)
+        .join(
+            df_cpx.select('var_index', 'id', 'filter', 'varsubtype'),
+            on='var_index', how='inner',
         )
     )
 
-    # Check columns
-    col_set = set(df.collect_schema().names())
+    if is_pass is not None:
+        df = df.filter((pl.col('filter').list.len() == 0) == is_pass)
 
-    if (missing_cols := set(df_as.filter('required').select('field').to_series()) - col_set):
-        n = len(missing_cols)
-        missing_cols = ', '.join(sorted(missing_cols)[:3]) + ('...' if n > 0 else '')
-
-        raise ValueError(f'Missing {n} columns in alignment track definition: {missing_cols}')
-
-    df_as = df_as.filter(
-        pl.col('field').is_in(col_set)
+    struct_type = (
+        pl.when(pl.col('type') == 'DEL').then(pl.lit('DEL'))
+        .when(pl.col('type') == 'NML').then(pl.lit('NML'))
+        .when(pl.col('type').str.starts_with('MIX')).then(pl.lit('MIX'))
+        .when(pl.col('type').str.starts_with('INV')).then(pl.lit('INV'))
+        .otherwise(pl.lit('DUP'))
     )
 
-    chunk_iter = _chrom_chunks(
-        df, df_as,
-        _chrom_list(
-            *(callset_path[key] for key in ('inv', 'dup', 'cpx'))
+    is_cn_type = ~ pl.col('struct_type').is_in(['DEL', 'NML'])
+
+    df = (
+        df
+        .with_columns(struct_type.alias('struct_type'))
+        .with_columns(
+            # Color level: copy number up to the maximum (0 for DEL and NML, which have one color)
+            pl.when(is_cn_type)
+            .then(pl.col('depth').clip(1, max_level))
+            .otherwise(pl.lit(0))
+            .cast(pl.Int32)
+            .alias('_level')
         )
+        .sort('var_index', 'pos', 'end', maintain_order=True)
+        .with_columns(
+            # Join adjacent intervals of a variant with the same type and color
+            (
+                (pl.col('var_index') != pl.col('var_index').shift(1))
+                | (pl.col('chrom') != pl.col('chrom').shift(1))
+                | (pl.col('struct_type') != pl.col('struct_type').shift(1))
+                | (pl.col('_level') != pl.col('_level').shift(1))
+                | (pl.col('pos') != pl.col('end').shift(1))
+            ).fill_null(True).cum_sum().alias('_run')
+        )
+        .group_by('_run', maintain_order=True)
+        .agg(
+            pl.col('chrom').first(),
+            pl.col('pos').first(),
+            pl.col('end').last(),
+            pl.col('var_index').first(),
+            pl.col('id').first(),
+            pl.col('filter').first(),
+            pl.col('varsubtype').first(),
+            pl.col('struct_type').first(),
+            pl.col('_level').first(),
+            pl.col('depth').min().alias('copy_min'),
+            pl.col('depth').max().alias('copy_max'),
+            pl.col('type').str.join(':').alias('trace_type'),
+        )
+        .drop('_run')
+        .join(_read_cpx_struct_color_table(), on=['struct_type', '_level'], how='left')
+        .with_columns(
+            (
+                pl.when(~ is_cn_type)
+                .then(pl.format('{} ({})', 'id', 'struct_type'))
+                .when(pl.col('copy_min') == pl.col('copy_max'))
+                .then(pl.format('{} ({} {}x)', 'id', 'struct_type', 'copy_min'))
+                .otherwise(pl.format('{} ({} {}-{}x)', 'id', 'struct_type', 'copy_min', 'copy_max'))
+            ).alias('label'),
+            pl.col('pos').alias('pos_thick'),
+            pl.col('end').alias('end_thick'),
+            pl.lit(1000).alias('track_score'),
+            pl.lit('.').alias('strand'),
+            pl.col('color').fill_null(fig_util.color_to_ucsc_string((0, 0, 0))),
+            pl.col('filter').list.join(',').alias('filter'),
+        )
+        .drop('_level')
     )
 
-    # AS file lines
-    as_lines = [
-        f'table {track_desc_short}',
-        f'"{track_desc_long}"',
-        '('
-    ] + [
-        '{type} {name}; "{desc}"'.format(**row)
-        for row in df_as.iter_rows(named=True)
-    ] + [
-        ')'
-    ]
-
-    return chunk_iter, as_lines
+    return df
 
 
 #
@@ -478,14 +549,14 @@ def align(
 ) -> tuple[pl.LazyFrame, list[str]]:
     """Create alignment track.
 
-    :param trim: Trim type (none, qry, qryref).
+    Each haplotype has its own color (see `rotate_map`), lighter for records with filters.
+
+    :param align_defs: Alignment definitions, one per haplotype in track color order. Each has keys "asm_name", "hap",
+        "align_path", and "trim" (none, qry, or qryref).
     :param field_path: Path to field table describing track fields.
 
     :return: Tuple of alignment DataFrame and AS file lines.
     """
-    mpl = util.require_optional_module('matplotlib')
-
-    # Get track description
     track_desc_short, track_desc_long = get_track_desc_align(
         'PAV Align',
         {
@@ -494,112 +565,177 @@ def align(
         }
     )
 
-    # Read field table
     df_as = _read_df_as(ALIGN_TRACK_TABLE_FILENAME, field_path)
 
-    # Initialise colors
-    colormap = mpl.colormaps[fig_const.ALIGN_COLORMAP]
-    rotate_iter = rotate_map()
+    df_list = [
+        _align_def_frame(align_def, i, color)
+        for i, (align_def, color) in enumerate(zip(align_defs, _hap_colors(len(align_defs))))
+    ]
 
-    # Read alignments
-    df_list = list()
+    return _align_track(df_list, df_as, track_desc_short, track_desc_long)
 
-    for i, align_def in enumerate(align_defs):
-        align_path = Path(p) if (p := align_def.get('align_path', None)) is not None else None
-        hap = align_def.get('hap', None)
-        asm_name = align_def.get('asm_name', '')
-        trim = TRIM_DESC.get(align_def.get('trim', None), 'Unknown')
 
-        color = colormap(next(rotate_iter))
+def align_ins_remap(
+        align_defs: list[dict[str, str | Path]],
+        field_path: Optional[Path | str] = None,
+) -> tuple[pl.LazyFrame, list[str]]:
+    """Create a track of remapped insertion records.
 
-        color_pass = pl.lit(
-            fig_util.color_to_ucsc_string(color)
-        ).cast(pl.String)
+    Records map the inserted sequence of intra-alignment insertions to the reference
+    (:func:`pav3.align.remap.map_insertions`). Each record is linked to the call it belongs to ("call_id"): the
+    insertion, or the large variant call replacing it, which is the call variants on the record are inner variants of
+    (:func:`pav3.call.integrate.remap_inner_link`). Colors are the same as the alignment track (`align`).
 
-        color_fail = pl.lit(
-            fig_util.color_to_ucsc_string(
-                fig_util.lighten_color(color, 0.25)
-            )
-        ).cast(pl.String)
+    :param align_defs: Alignment definitions, one per haplotype in track color order. Each has keys "asm_name", "hap",
+        "align_path" (remapped insertion records), "callset_path_insdel", "callset_path_inv", "callset_path_cpx", and
+        "remap_action_path" (results of large variant calls over remapped insertions).
+    :param field_path: Path to field table describing track fields. If None, the alignment track fields and the
+        remapped insertion fields are used.
 
-        if hap is None or not (hap := str(hap).strip()):
-            raise ValueError(f'Haplotype not found for alignment definition index {i}')
+    :return: Tuple of alignment DataFrame and AS file lines.
+    """
+    if field_path is None:
+        df_as = pl.concat([
+            _read_df_as(ALIGN_TRACK_TABLE_FILENAME),
+            _read_df_as(ALIGN_INSREMAP_TRACK_TABLE_FILENAME),
+        ])
+    else:
+        df_as = _read_df_as(ALIGN_TRACK_TABLE_FILENAME, field_path)
 
-        if align_path is None or not align_path.is_file():
-            raise FileNotFoundError(f'Alignment file not found for alignment definition index {i}: {str(align_path)}')
+    df_list = []
+
+    for i, (align_def, color) in enumerate(zip(align_defs, _hap_colors(len(align_defs)))):
+        path = {
+            key: _callset_path(align_def, f'callset_path_{key}')
+            for key in ('insdel', 'inv', 'cpx')
+        }
+
+        df_link = call_integrate.remap_inner_link(
+            df_remap=pl.scan_parquet(_callset_path(align_def, 'align_path')),
+            df_insdel=pl.scan_parquet(path['insdel']),
+            df_action=pl.scan_parquet(_callset_path(align_def, 'remap_action_path')),
+            df_call=pl.concat([
+                pl.scan_parquet(path[key]).select('var_index', 'id', 'filter')
+                for key in ('inv', 'cpx')
+            ]),
+        ).select('align_index', pl.col('_inner_id').alias('call_id'))
 
         df_list.append(
-            pl.scan_parquet(align_path)
-            .with_row_index('_index')
-            .drop('asm_name', 'hap', 'trim', 'align_ops', strict=False)
+            _align_def_frame({**align_def, 'trim': 'none'}, i, color)
+            .join(df_link, on='align_index', how='left')
             .with_columns(
-                pl.lit(asm_name).alias('asm_name'),
+                pl.col('var_index').alias('ins_var_index'),
+                pl.col('var_align_index').alias('ins_align_index'),
+                pl.concat_str(
+                    'qry_id', pl.lit(':'), pl.col('var_qry_pos') + 1, pl.lit('-'), pl.col('var_qry_end')
+                ).alias('ins_qry_region'),
+            )
+        )
+
+    return _align_track(df_list, df_as, 'PavAlignInsRemap', 'PAV Align (Remapped insertions)')
+
+
+def align_filled(
+        align_defs: list[dict[str, str | Path]],
+        field_path: Optional[Path | str] = None,
+) -> tuple[pl.LazyFrame, list[str]]:
+    """Create a track of filled loci in merged alignment records.
+
+    A filled locus is a region of a merged alignment record aligned by PAV across a gap between aligner records
+    (:const:`pav3.align.merge.FILLED_LOCI_SCHEMA`). Loci are drawn in the color of the haplotype in the alignment
+    track (`align`), dimmed by how much of the locus is left after trimming:
+
+        * Complete in query-reference-trimmed alignments: Full color.
+        * Complete in query-trimmed alignments, but not in query-reference-trimmed alignments: Slightly dimmed by
+          blending with white (:const:`pav3.fig.const.ALIGN_FILL_DIM_QRY`).
+        * Not complete in query-trimmed alignments: Dimmed to the color of filtered records
+          (:const:`pav3.fig.const.ALIGN_FILL_DIM_NONE`).
+
+    A locus is complete in a trimmed table if the record with the same alignment index contains it on the reference and
+    the query. Loci with no reference bases (flanking records overlap on the reference) are drawn as 1 bp.
+
+    :param align_defs: Definitions, one per haplotype in track color order. Each has keys "asm_name", "hap",
+        "filled_path" (filled loci), and "align_path_none", "align_path_qry", and "align_path_qryref" (alignment
+        tables by trim level).
+    :param field_path: Path to field table describing track fields.
+
+    :return: Tuple of filled loci DataFrame and AS file lines.
+    """
+    df_as = _read_df_as(ALIGN_FILL_TRACK_TABLE_FILENAME, field_path)
+
+    df_list = []
+
+    for i, (align_def, color) in enumerate(zip(align_defs, _hap_colors(len(align_defs)))):
+        hap = _align_def_hap(align_def, i)
+
+        color_status = {
+            'QRYREF': fig_util.color_to_ucsc_string(color),
+            'QRY': fig_util.color_to_ucsc_string(fig_util.tint_color(color, fig_const.ALIGN_FILL_DIM_QRY)),
+            'NONE': fig_util.color_to_ucsc_string(fig_util.lighten_color(color, fig_const.ALIGN_FILL_DIM_NONE)),
+        }
+
+        df = (
+            pl.scan_parquet(_callset_path(align_def, 'filled_path'))
+            .with_row_index('_index')
+            .join(
+                pl.scan_parquet(_callset_path(align_def, 'align_path_none'))
+                .select('align_index', 'is_rev', pl.col('filter').alias('_align_filter')),
+                on='align_index', how='left',
+            )
+        )
+
+        for trim in ('qry', 'qryref'):
+            df = _filled_complete(df, _callset_path(align_def, f'align_path_{trim}'), f'_in_{trim}')
+
+        df_list.append(
+            df
+            .with_columns(
+                pl.lit(str(align_def.get('asm_name', ''))).alias('asm_name'),
                 pl.lit(hap).alias('hap'),
-                pl.lit(trim).alias('trim'),
-                (
-                    pl.when(pl.col('filter').list.len() == 0)
-                    .then(color_pass)
-                    .otherwise(color_fail)
-                ).alias('color'),
                 pl.lit(i).alias('_align_def_index'),
-                expr.qry_region_expr().alias('qry_region'),
+                (
+                    pl.when('_in_qryref').then(pl.lit('QRYREF'))
+                    .when('_in_qry').then(pl.lit('QRY'))
+                    .otherwise(pl.lit('NONE'))
+                ).alias('trim_status'),
+            )
+            .with_columns(
+                pl.col('trim_status').replace_strict(color_status, return_dtype=pl.String).alias('color'),
             )
         )
 
     df = (
         pl.concat(df_list)
         .sort('chrom', 'pos', 'end', '_align_def_index', '_index')
-
+        .with_columns(
+            pl.concat_str(
+                'qry_id',
+                pl.lit(', hap='), 'hap',
+                pl.lit(', idx='), 'align_index',
+                pl.lit(', pass='), 'merge_pass',
+            ).alias('id'),
+            (pl.col('end') - pl.col('pos')).alias('len_ref'),
+            (pl.col('qry_end') - pl.col('qry_pos')).alias('len_qry'),
+            pl.max_horizontal('end', pl.col('pos') + 1).alias('end'),
+            pl.col('flank_align_index').struct.field('up').cast(pl.String).alias('flank_up'),
+            pl.col('flank_align_index').struct.field('dn').cast(pl.String).alias('flank_dn'),
+            pl.col('_align_filter').list.join(',').alias('filter'),
+            pl.lit(1000).alias('track_score'),
+            (
+                pl.when(pl.col('is_rev').is_null()).then(pl.lit('.'))
+                .when('is_rev').then(pl.lit('-'))
+                .otherwise(pl.lit('+'))
+            ).alias('strand'),
+            expr.qry_region_expr().alias('qry_region'),
+        )
         .with_columns(
             pl.col('pos').alias('pos_thick'),
             pl.col('end').alias('end_thick'),
-            pl.col('filter').list.join(',').cast(pl.String).alias('filter'),
-            pl.concat_str(
-                'qry_id',
-                pl.lit(', hap='),
-                'hap',
-                pl.lit(', idx='),
-                'align_index',
-                pl.lit(', qry_ord='),
-                'qry_order',
-            ).alias('id'),
-            (pl.col('match_prop') * 1000).clip(0.0, 1000.0).cast(pl.Int32).alias('track_score'),
-            pl.col('rg').fill_null('.').cast(pl.String).alias('rg'),
-            (pl.when('is_rev').then(pl.lit('-')).otherwise(pl.lit('+'))).cast(pl.String).alias('strand'),
         )
-        .drop('_align_def_index', '_index', 'qry_id', 'qry_pos', 'qry_end', 'is_rev')
         .collect()
     )
 
-    # Check columns
-    col_set = set(df.columns)
-
-    if (missing_cols := set(df_as.filter('required').select('field').to_series()) - col_set):
-        n = len(missing_cols)
-        missing_cols = ', '.join(sorted(missing_cols)[:3]) + ('...' if n > 0 else '')
-
-        raise ValueError(f'Missing {n} columns in variant track table: {missing_cols}')
-
-    df_as = df_as.filter(
-        pl.col('field').is_in(df.columns)
-    )
-
-    df = df.select(df_as.select('field').to_series().to_list())
-    df = set_default_as_types(df, df_as, strict=True)
-
-    # AS file lines
-    as_lines = [
-        f'table {track_desc_short}',
-        f'"{track_desc_long}"',
-        '('
-    ] + [
-        '{type} {name}; "{desc}"'.format(**row)
-        for row in df_as.iter_rows(named=True)
-    ] + [
-        ')'
-    ]
-
-    return df.lazy(), as_lines
+    return _finish_table_track(df, df_as, 'PavAlignFill', 'PAV Align (Filled loci)')
 
 
 def get_track_desc_align(
@@ -638,7 +774,7 @@ def get_track_desc_align(
         trim, trim_desc = trim_list[0]
         trim_desc_short = trim.capitalize()
 
-    elif len(trim) > 1:
+    elif len(trim_list) > 1:
         trim_desc_short = 'Multi'
         trim_desc = '/'.join(t[1] for t in trim_list)
 
@@ -786,6 +922,460 @@ def set_default_as_types(
     return df
 
 
+def _as_lines(
+        df_as: pl.DataFrame,
+        track_desc_short: str,
+        track_desc_long: str,
+) -> list[str]:
+    """Get AutoSQL file lines for a track.
+
+    :param df_as: Field table filtered to the fields in the track.
+    :param track_desc_short: Table name.
+    :param track_desc_long: Table description.
+
+    :return: AS file lines.
+    """
+    return [
+        f'table {track_desc_short}',
+        f'"{track_desc_long}"',
+        '('
+    ] + [
+        '{type} {name}; "{desc}"'.format(**row)
+        for row in df_as.iter_rows(named=True)
+    ] + [
+        ')'
+    ]
+
+
+def _check_as_fields(
+        col_set: Iterable[str],
+        df_as: pl.DataFrame,
+        track_type: str,
+) -> pl.DataFrame:
+    """Check that a track has every required field and get the field table of the fields it has.
+
+    :param col_set: Track columns.
+    :param df_as: Field table.
+    :param track_type: Track type for error messages.
+
+    :return: Field table filtered to the fields in `col_set`.
+
+    :raises ValueError: If a required field is missing.
+    """
+    col_set = set(col_set)
+
+    if missing_cols := set(df_as.filter('required').select('field').to_series()) - col_set:
+        n = len(missing_cols)
+        missing_str = ', '.join(sorted(missing_cols)[:3]) + ('...' if n > 3 else '')
+
+        raise ValueError(f'Missing {n} required column(s) in {track_type} track: {missing_str}')
+
+    return df_as.filter(pl.col('field').is_in(col_set))
+
+
+def _var_track(
+        df: pl.LazyFrame,
+        df_as: pl.DataFrame,
+        asm_name: str,
+        hap: str,
+        varclass: str,
+        vartype: str,
+        chrom_list: list[str],
+) -> tuple[Iterator[pl.LazyFrame], list[str]]:
+    """Check fields of a variant track and get its chunks and AS file lines.
+
+    :param df: Track table.
+    :param df_as: Field table.
+    :param asm_name: Assembly name.
+    :param hap: Haplotype.
+    :param varclass: Variant class (key of `VARCLASS_FMT`).
+    :param vartype: Variant type (key of `VARTYPE_FMT`).
+    :param chrom_list: Chromosomes in output order.
+
+    :return: Tuple of an iterator over per-chromosome LazyFrames and AS file lines.
+    """
+    df_as = _check_as_fields(df.collect_schema().names(), df_as, 'variant')
+
+    track_desc_short = f'PAVCallHap{asm_name}{hap}{varclass.capitalize()}{vartype.capitalize()}'
+    track_desc_long = f'PAV Call Hap ({asm_name}-{hap}: {VARCLASS_FMT[varclass]} {VARTYPE_FMT[vartype]})'
+
+    return _chrom_chunks(df, df_as, chrom_list), _as_lines(df_as, track_desc_short, track_desc_long)
+
+
+def _finish_table_track(
+        df: pl.DataFrame,
+        df_as: pl.DataFrame,
+        track_desc_short: str,
+        track_desc_long: str,
+) -> tuple[pl.LazyFrame, list[str]]:
+    """Check fields of a collected track, select and format them, and get AS file lines.
+
+    :param df: Track table sorted for output.
+    :param df_as: Field table.
+    :param track_desc_short: Table name.
+    :param track_desc_long: Table description.
+
+    :return: Tuple of the track LazyFrame and AS file lines.
+    """
+    df_as = _check_as_fields(df.columns, df_as, 'alignment')
+
+    df = df.select(df_as.select('field').to_series().to_list())
+    df = set_default_as_types(df, df_as, strict=True)
+
+    return df, _as_lines(df_as, track_desc_short, track_desc_long)
+
+
+def _hap_colors(n: int) -> list[tuple[float, float, float]]:
+    """Get haplotype colors for alignment tracks.
+
+    :param n: Number of haplotypes.
+
+    :return: A color for each haplotype in track order (see `rotate_map`).
+    """
+    mpl = util.require_optional_module('matplotlib')
+
+    colormap = mpl.colormaps[fig_const.ALIGN_COLORMAP]
+
+    return [colormap(val)[:3] for val in itertools.islice(rotate_map(), n)]
+
+
+def _align_def_hap(
+        align_def: dict[str, str | Path],
+        i: int,
+) -> str:
+    """Get the haplotype of an alignment track definition.
+
+    :param align_def: Alignment track definition.
+    :param i: Definition index for error messages.
+
+    :return: Haplotype name.
+
+    :raises ValueError: If the haplotype is missing.
+    """
+    hap = align_def.get('hap', None)
+
+    if hap is None or not (hap := str(hap).strip()):
+        raise ValueError(f'Haplotype not found for alignment definition index {i}')
+
+    return hap
+
+
+def _align_def_frame(
+        align_def: dict[str, str | Path],
+        i: int,
+        color: tuple[float, float, float],
+) -> pl.LazyFrame:
+    """Read the alignment records of one haplotype for an alignment track.
+
+    :param align_def: Alignment definition with keys "asm_name", "hap", "align_path", and "trim".
+    :param i: Definition index (sort order of haplotypes for records at the same position).
+    :param color: Haplotype color.
+
+    :return: Alignment records with track columns "asm_name", "hap", "trim", "color", and "qry_region" added.
+    """
+    hap = _align_def_hap(align_def, i)
+    align_path = _callset_path(align_def, 'align_path')
+
+    color_pass = pl.lit(fig_util.color_to_ucsc_string(color)).cast(pl.String)
+    color_fail = pl.lit(
+        fig_util.color_to_ucsc_string(fig_util.lighten_color(color, fig_const.FILTER_LIGHTEN))
+    ).cast(pl.String)
+
+    return (
+        pl.scan_parquet(align_path)
+        .with_row_index('_index')
+        .drop('asm_name', 'hap', 'trim', 'align_ops', strict=False)
+        .with_columns(
+            pl.lit(str(align_def.get('asm_name', ''))).alias('asm_name'),
+            pl.lit(hap).alias('hap'),
+            pl.lit(TRIM_DESC.get(align_def.get('trim', None), 'Unknown')).alias('trim'),
+            (
+                pl.when(pl.col('filter').list.len() == 0)
+                .then(color_pass)
+                .otherwise(color_fail)
+            ).alias('color'),
+            pl.lit(i).alias('_align_def_index'),
+            expr.qry_region_expr().alias('qry_region'),
+        )
+    )
+
+
+def _align_track(
+        df_list: list[pl.LazyFrame],
+        df_as: pl.DataFrame,
+        track_desc_short: str,
+        track_desc_long: str,
+) -> tuple[pl.LazyFrame, list[str]]:
+    """Merge haplotype alignment records into a track.
+
+    :param df_list: Alignment records for each haplotype (see `_align_def_frame`).
+    :param df_as: Field table.
+    :param track_desc_short: Table name.
+    :param track_desc_long: Table description.
+
+    :return: Tuple of the track LazyFrame and AS file lines.
+    """
+    df = pl.concat(df_list, how='diagonal')
+
+    if 'alignment_source' in df.collect_schema().names():
+        df = df.with_columns(
+            pl.col('alignment_source').replace_strict(
+                ALIGNMENT_SOURCE_LABEL, default='UNKNOWN', return_dtype=pl.String
+            )
+        )
+        id_src = (
+            pl.when(pl.col('alignment_source') != ALIGNMENT_SOURCE_LABEL[const.ALIGNMENT_SOURCE_ALIGNER])
+            .then(pl.concat_str(pl.lit(', src='), 'alignment_source'))
+            .otherwise(pl.lit(''))
+        )
+    else:
+        id_src = pl.lit('')
+
+    df = (
+        df
+        .sort('chrom', 'pos', 'end', '_align_def_index', '_index')
+        .with_columns(
+            pl.col('pos').alias('pos_thick'),
+            pl.col('end').alias('end_thick'),
+            pl.col('filter').list.join(',').cast(pl.String).alias('filter'),
+            pl.concat_str(
+                'qry_id',
+                pl.lit(', hap='),
+                'hap',
+                pl.lit(', idx='),
+                'align_index',
+                pl.lit(', qry_ord='),
+                'qry_order',
+                id_src,
+            ).alias('id'),
+            (pl.col('match_prop') * 1000).clip(0.0, 1000.0).cast(pl.Int32).alias('track_score'),
+            pl.col('rg').fill_null('.').cast(pl.String).alias('rg'),
+            (pl.when('is_rev').then(pl.lit('-')).otherwise(pl.lit('+'))).cast(pl.String).alias('strand'),
+        )
+        .drop('_align_def_index', '_index', 'qry_id', 'qry_pos', 'qry_end', 'is_rev')
+        .collect()
+    )
+
+    return _finish_table_track(df, df_as, track_desc_short, track_desc_long)
+
+
+def _filled_complete(
+        df: pl.LazyFrame,
+        align_path: Path,
+        col_name: str,
+) -> pl.LazyFrame:
+    """Add a column marking filled loci complete in an alignment table.
+
+    :param df: Filled loci.
+    :param align_path: Alignment table.
+    :param col_name: Name of the column to add.
+
+    :return: `df` with a boolean column `col_name`, True if the record with the locus' alignment index contains the
+        locus on the reference and the query.
+    """
+    return (
+        df
+        .join(
+            pl.scan_parquet(align_path).select(
+                'align_index',
+                pl.col('pos').alias('_rec_pos'),
+                pl.col('end').alias('_rec_end'),
+                pl.col('qry_pos').alias('_rec_qry_pos'),
+                pl.col('qry_end').alias('_rec_qry_end'),
+            ),
+            on='align_index', how='left',
+        )
+        .with_columns(
+            (
+                (pl.col('_rec_pos') <= pl.col('pos'))
+                & (pl.col('end') <= pl.col('_rec_end'))
+                & (pl.col('_rec_qry_pos') <= pl.col('qry_pos'))
+                & (pl.col('qry_end') <= pl.col('_rec_qry_end'))
+            ).fill_null(False).alias(col_name)
+        )
+        .drop('_rec_pos', '_rec_end', '_rec_qry_pos', '_rec_qry_end')
+    )
+
+
+def _cpx_segments(
+        df_segment: pl.LazyFrame,
+        df_cpx: pl.LazyFrame,
+        df_fai: pl.LazyFrame,
+) -> pl.LazyFrame:
+    """Get track records for the segments of complex variants.
+
+    See `call_hap_cpx`.
+
+    :param df_segment: Segment table (:const:`pav3.lgsv.interval.SEGMENT_TABLE_SCHEMA` with "var_index").
+    :param df_cpx: Complex variant table.
+    :param df_fai: Chromosome lengths ("chrom" and "_chrom_len").
+
+    :return: Segment records with "pos_thick" and "end_thick".
+    """
+    is_ins = pl.col('vartype') == 'CPX_INS'
+
+    seg_strand = pl.when(pl.col('is_rev')).then(pl.lit('-')).otherwise(pl.lit('+'))
+
+    return (
+        df_segment
+        .drop('id', 'score', strict=False)
+        .rename({'filter': '_seg_filter'})
+        .join(  # Complex variant segments only
+            df_cpx.select(
+                'var_index',
+                pl.col('id').alias('_cpx_id'),
+                pl.col('qry_rev').alias('_cpx_is_rev'),
+                'filter', 'call_source', 'var_score',
+            ),
+            on='var_index', how='inner',
+        )
+        .sort('var_index', 'seg_index')
+        .with_columns(
+            pl.col('filter_pass').fill_null(False),
+            pl.col('is_aligned').fill_null(False),
+        )
+        .with_columns(
+            # Segments in the variant structure: anchors and aligned segments, excluding aligned segments failing
+            # filters if the anchors pass (pav3.lgsv.struct)
+            (~ pl.col('is_anchor') | pl.col('filter_pass')).all().over('var_index').alias('_anchor_pass'),
+        )
+        .with_columns(
+            (
+                pl.col('is_anchor')
+                | (pl.col('is_aligned') & (pl.col('filter_pass') | ~ pl.col('_anchor_pass')))
+            ).alias('_is_struct'),
+        )
+        .with_columns(
+            # Breakpoint: reference position where the last segment in the structure ends on the query
+            pl.when('_is_struct').then(
+                pl.when('is_rev').then('pos').otherwise('end')
+            ).alias('_bp'),
+            pl.when('_is_struct').then('chrom').alias('_bp_chrom'),
+        )
+        .with_columns(
+            pl.col('_bp').fill_null(strategy='forward').over('var_index'),
+            pl.col('_bp_chrom').fill_null(strategy='forward').over('var_index'),
+        )
+        .filter(~ pl.col('is_anchor'))
+        .with_columns(
+            pl.col('seg_index').rank('ordinal').over('var_index').alias('_seg_num'),
+            pl.len().over('var_index').alias('_seg_count'),
+            (
+                pl.when(~ pl.col('_is_struct')).then(pl.lit('CPX_INS'))
+                .when(pl.col('is_rev') ^ pl.col('_cpx_is_rev')).then(pl.lit('CPX_INVDUP'))
+                .otherwise(pl.lit('CPX_DUP'))
+            ).alias('vartype'),
+            pl.when('is_aligned').then(
+                pl.concat_str(
+                    'chrom', pl.lit(':'), pl.col('pos') + 1, pl.lit('-'), 'end', pl.lit('('), seg_strand, pl.lit(')')
+                )
+            ).alias('_seg_ref'),
+        )
+        .with_columns(
+            pl.concat_str(pl.col('_cpx_id'), pl.lit(':'), '_seg_num').alias('id'),
+            pl.concat_str(
+                pl.lit('Segment '), '_seg_num', pl.lit('/'), '_seg_count',
+                pl.lit(', len_ref='), pl.col('len_ref').cast(pl.String).fill_null('.'),
+                pl.lit(', len_qry='), pl.col('len_qry').cast(pl.String).fill_null('.'),
+                (
+                    pl.when(pl.col('is_aligned') & ~ pl.col('_is_struct'))
+                    .then(pl.concat_str(pl.lit(', not in structure, aligned='), '_seg_ref'))
+                    .otherwise(pl.lit(''))
+                ),
+                (
+                    pl.when(pl.col('_seg_filter').list.len() > 0)
+                    .then(pl.concat_str(pl.lit(', align_filter='), pl.col('_seg_filter').list.join(',')))
+                    .otherwise(pl.lit(''))
+                ),
+            ).alias('cpx_info'),
+            (
+                pl.when(pl.col('align_index').is_not_null())
+                .then(pl.concat_list('align_index'))
+                .otherwise(pl.lit([], dtype=schema.VARIANT['align_source']))
+            ).cast(schema.VARIANT['align_source']).alias('align_source'),
+            pl.when(is_ins).then('_bp_chrom').otherwise('chrom').alias('chrom'),
+        )
+        .join(df_fai, on='chrom', how='left')
+        .with_columns(
+            pl.when(is_ins)
+            .then(pl.col('_bp').clip(0, pl.col('_chrom_len') - 1))
+            .otherwise('pos')
+            .alias('pos'),
+            pl.when(is_ins)
+            .then(pl.max_horizontal('len_qry', pl.lit(1)))
+            .otherwise(pl.col('end') - pl.col('pos'))
+            .alias('varlen'),
+        )
+        .with_columns(
+            pl.when(is_ins).then(pl.col('pos') + 1).otherwise('end').alias('end'),
+        )
+        .with_columns(
+            pl.col('pos').alias('pos_thick'),
+            pl.col('end').alias('end_thick'),
+        )
+        .pipe(_ins_span, is_ins, True)
+        .select(
+            'chrom', 'pos', 'end', 'pos_thick', 'end_thick', 'id', 'vartype', 'varlen',
+            'qry_id', 'qry_pos', 'qry_end',
+            'filter', 'call_source', 'var_score', 'align_source', 'cpx_info', 'var_index',
+        )
+    )
+
+
+def _callset_desc(
+        callset_def: dict[str, str | Path],
+        default_varclass: str,
+        default_vartype: str = 'unknown',
+) -> tuple[str, str, str, str]:
+    """Get the assembly, haplotype, variant class, and variant type of a callset definition.
+
+    :param callset_def: Callset definition.
+    :param default_varclass: Variant class if not in the definition.
+    :param default_vartype: Variant type if not in the definition.
+
+    :return: Tuple of assembly name, haplotype, variant class, and variant type.
+    """
+    asm_name = asm_name if (asm_name := str(callset_def.get('asm_name', '')).strip()) else 'Unknown'
+    hap = hap if (hap := str(callset_def.get('hap', '')).strip()) else 'Unknown'
+    vartype = (vartype if (vartype := str(callset_def.get('vartype', '')).strip()) else default_vartype).lower()
+    varclass = (varclass if (varclass := str(callset_def.get('varclass', '')).strip()) else default_varclass).lower()
+
+    return asm_name, hap, varclass, vartype
+
+
+def _callset_path(
+        callset_def: dict[str, str | Path],
+        key: str,
+) -> Path:
+    """Get an input file path from a callset or alignment definition.
+
+    :param callset_def: Definition.
+    :param key: Path key.
+
+    :return: Path.
+
+    :raises FileNotFoundError: If the path is missing or not a file.
+    """
+    path = Path(p) if (p := callset_def.get(key, None)) is not None else None
+
+    if path is None or not path.is_file():
+        raise FileNotFoundError(f'Input file not found for {key}: {path}')
+
+    return path
+
+
+def _chrom_len_table(
+        df_fai: pl.LazyFrame | pl.DataFrame,
+) -> pl.LazyFrame:
+    """Get chromosome lengths for joining to track tables.
+
+    :param df_fai: Reference table with "chrom" and "len" columns.
+
+    :return: Table with columns "chrom" and "_chrom_len".
+    """
+    return df_fai.lazy().select('chrom', pl.col('len').alias('_chrom_len'))
+
+
 def _chrom_list(
         *callset_paths: Path | str,
 ) -> list[str]:
@@ -879,7 +1469,7 @@ def _read_var_color_table():
                 '_is_pass': is_pass,
                 'color': (
                     fig_util.color_to_ucsc_string(
-                        color if is_pass else fig_util.lighten_color(color, 0.25)
+                        color if is_pass else fig_util.lighten_color(color, fig_const.FILTER_LIGHTEN)
                     )
                 )
             }
@@ -890,6 +1480,33 @@ def _read_var_color_table():
         schema={
             'vartype': pl.String,
             '_is_pass': pl.Boolean,
+            'color': pl.String,
+        },
+    ).lazy()
+
+
+def _read_cpx_struct_color_table() -> pl.LazyFrame:
+    """Get complex variant structure colors by structure type and color level.
+
+    :return: Table with columns "struct_type", "_level" (copy number up to the maximum level, 0 for DEL and NML), and
+        "color".
+    """
+    row_list = []
+
+    for struct_type, color in fig_const.CPX_STRUCT_COLOR.items():
+        if struct_type in {'DEL', 'NML'}:
+            row_list.append((struct_type, 0, fig_util.color_to_ucsc_string(color)))
+            continue
+
+        for level, amount in fig_const.CPX_STRUCT_INTENSITY.items():
+            row_list.append((struct_type, level, fig_util.color_to_ucsc_string(fig_util.tint_color(color, amount))))
+
+    return pl.DataFrame(
+        row_list,
+        orient='row',
+        schema={
+            'struct_type': pl.String,
+            '_level': pl.Int32,
             'color': pl.String,
         },
     ).lazy()
@@ -927,8 +1544,17 @@ def _var_fields(
         )
 
     if 'varsubtype' in col_set:
+        # Empty for complex variants with no reference context
         field_list.append(
-            pl.col('varsubtype').fill_null('.')
+            pl.when(pl.col('varsubtype').is_null() | (pl.col('varsubtype') == ''))
+            .then(pl.lit('.'))
+            .otherwise(pl.col('varsubtype'))
+            .alias('varsubtype')
+        )
+
+    if 'var_index' in col_set:
+        field_list.append(
+            call_util.var_index_source_expr()
         )
 
     if 'hom_ref' in col_set:
@@ -976,6 +1602,11 @@ def _var_fields(
                         .then(pl.lit('-'))
                         .otherwise(pl.lit('+'))
                     ),
+                    (
+                        pl.when(pl.element().struct.field('is_tandem').fill_null(False))
+                        .then(pl.lit(',TD'))
+                        .otherwise(pl.lit(''))
+                    ),
                     pl.lit(')'),
                 )
             ).list.join(',')
@@ -1004,6 +1635,13 @@ def _var_fields(
                     pl.element().struct.field('qry_end'),
                 )
             ).list.join(',')
+        )
+
+    if 'seq_ref_pos' in col_set and 'seq_ref_end' in col_set:
+        field_list.append(
+            pl.concat_str(
+                'chrom', pl.lit(':'), pl.col('seq_ref_pos') + 1, pl.lit('-'), 'seq_ref_end'
+            ).alias('seq_ref_region')
         )
 
     # Merge fields (merged callsets only, see pav3.schema.VARIANT)
@@ -1063,12 +1701,14 @@ def _set_lines(
             pl.col('end').alias('end_thick'),
         )
 
+    is_ins = pl.col('vartype') == 'INS'
+
     if thick_lines:
         return (
             df
             .with_columns(
                 (
-                    pl.when(pl.col('vartype') == 'INS')
+                    pl.when(is_ins)
                     .then(pl.col('pos') + pl.col('varlen'))
                     .otherwise(pl.col('end'))
                 )
@@ -1081,36 +1721,55 @@ def _set_lines(
             )
         )
 
-    # Thin lines
-    divider = 2 if center_ins else 1
-
-    return (
-        df
-        .with_columns(
+    # Thin lines: Thick line at the insertion site, no thick part for other variants
+    return _ins_span(
+        df.with_columns(
             pl.col('pos').alias('pos_thick'),
-            (
-                pl.when(pl.col('vartype') == 'INS')
-                .then('end')
-                .otherwise('pos')  # No thick part of pos_thick == end_thick
-                .alias('end_thick')
-            ),
-            (
-                pl.when(pl.col('vartype') == 'INS')
-                .then(
-                    (pl.col('end') + pl.col('varlen') // divider)
-                    .clip(0, pl.col('_chrom_len'))
-                )
+            pl.when(is_ins).then('end').otherwise('pos').alias('end_thick'),
+        ),
+        is_ins,
+        center_ins,
+    )
+
+
+def _ins_span(
+        df: pl.LazyFrame,
+        is_ins: pl.Expr,
+        center: bool = True,
+) -> pl.LazyFrame:
+    """Extend insertion records to the insertion length.
+
+    Insertion records span the 1 bp insertion site ("pos" to "end"), which is the thick part of the record
+    ("pos_thick" and "end_thick" are already set). Thin lines on either side of the site (`center`) or after it add up
+    to the insertion length ("varlen"), clipped to the chromosome ("_chrom_len").
+
+    :param df: Track table.
+    :param is_ins: Expression selecting insertion records. Other records are unchanged.
+    :param center: If True, center insertions on the insertion site. Otherwise, extend insertions from the insertion
+        site.
+
+    :return: Table with "pos" and "end" of insertion records extended.
+    """
+    if center:
+        return (
+            df
+            .with_columns(
+                pl.when(is_ins)
+                .then((pl.col('end') + pl.col('varlen') // 2).clip(0, pl.col('_chrom_len')))
                 .otherwise('end')
                 .alias('end')
             )
-        )
-        .with_columns(
-            pl.when(pl.col('vartype') == 'INS')
-            .then(
-                # Shift back if centered or runs off chrom
-                (pl.col('end') - pl.col('varlen')).clip(0)
+            .with_columns(
+                pl.when(is_ins)
+                .then((pl.col('end') - pl.col('varlen')).clip(0))
+                .otherwise('pos')
+                .alias('pos')
             )
-            .otherwise('pos')
-            .alias('pos')
         )
+
+    return df.with_columns(
+        pl.when(is_ins)
+        .then(pl.max_horizontal(pl.col('pos') + pl.col('varlen'), 'end').clip(0, pl.col('_chrom_len')))
+        .otherwise('end')
+        .alias('end')
     )

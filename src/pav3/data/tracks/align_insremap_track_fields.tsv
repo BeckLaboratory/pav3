@@ -1,0 +1,5 @@
+field	required	type	name	desc	info
+call_id	FALSE	string	callId	Call ID	"ID of the call the inserted sequence belongs to: the insertion, or the large variant call replacing it. Variants called on this record have this ID in ""inner"""
+ins_var_index	FALSE	uint	insVarIndex	INS var. index	Variant index of the remapped insertion
+ins_align_index	FALSE	uint	insAlignIndex	INS align index	Alignment index of the record the insertion was called on
+ins_qry_region	FALSE	lstring	insQryRegion	INS query region	Location of the inserted sequence in the assembly

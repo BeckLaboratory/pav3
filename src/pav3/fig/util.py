@@ -2,6 +2,7 @@
 
 __all__ = [
     'lighten_color',
+    'tint_color',
     'get_colors_pass_fail',
     'color_to_ucsc_string',
 ]
@@ -43,6 +44,23 @@ def lighten_color(
     c = colorsys.rgb_to_hls(*mpl.colors.to_rgb(c))
 
     return colorsys.hls_to_rgb(c[0], 1 - amount * (1 - c[1]), c[2])
+
+
+def tint_color(
+        color: Tuple[float, float, float],
+        amount: float,
+) -> Tuple[float, float, float]:
+    """Blend a color with white.
+
+    Unlike `lighten_color`, which raises the lightness and keeps the saturation, a tint moves every channel toward
+    white by the same proportion, so tints of one color form an even ramp from pale to full color.
+
+    :param color: RGB tuple (0.0-1.0 values). A trailing alpha value is dropped.
+    :param amount: Proportion of the color in the blend: 1.0 is the color, 0.0 is white.
+
+    :returns: Tinted RGB tuple.
+    """
+    return tuple(1.0 - amount * (1.0 - float(c)) for c in color[:3])
 
 
 def get_colors_pass_fail(

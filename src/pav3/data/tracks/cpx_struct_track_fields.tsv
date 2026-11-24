@@ -1,0 +1,19 @@
+field	required	type	name	desc	info
+chrom	TRUE	string	chrom	Reference chromosome	Reference chromosome
+pos	TRUE	uint	chromStart	Start position	Start position
+end	TRUE	uint	chromEnd	End position	End position
+label	TRUE	string	name	Structure	"Variant ID, structure type, and copy number"
+track_score	TRUE	uint	score	Score	Score
+strand	TRUE	char[1]	strand	Strand	Strand (always unstranded)
+pos_thick	TRUE	uint	thickStart	Coding region start	Coding region start
+end_thick	TRUE	uint	thickEnd	Coding region end	Coding region end
+color	TRUE	uint	reserved	Structure color	"Light red (DEL), light gray (NML), blue (DUP), green (INV), or purple (MIX), darker for more copies"
+asm_name	FALSE	lstring	assembly	Assembly	Assembly (sample) name
+hap	FALSE	string	haplotype	Haplotype	Haplotype variant was discovered on
+id	FALSE	string	varId	Variant ID	Complex variant ID
+struct_type	FALSE	string	structType	Structure	"DEL (no copies), NML (one forward copy), DUP (forward copies), INV (reverse copies and at most one forward copy), or MIX (reverse and multiple forward copies)"
+copy_min	FALSE	uint	copyMin	Min copies	Minimum copy number of the reference bases
+copy_max	FALSE	uint	copyMax	Max copies	Maximum copy number of the reference bases
+trace_type	FALSE	lstring	traceType	Trace type	Reference trace types joined into this record (elements of the variant subtype)
+varsubtype	FALSE	lstring	varSubtype	Ref. trace	Reference trace of the complex variant
+filter	FALSE	lstring	filter	Variant filters	Comma-separated list of filters applied to the complex variant or empty if it was not filtered

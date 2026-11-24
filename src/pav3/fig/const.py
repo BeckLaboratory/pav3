@@ -37,3 +37,35 @@ COLOR_VARTYPE: dict[str, tuple[float, float, float]] = {
     'CPX_UNMAPPED': (0.4510, 0.4510, 0.4510),
 }
 """Variant type colors."""
+
+FILTER_LIGHTEN: float = 0.25
+"""Lighten colors of filtered records by this amount (see :func:`pav3.fig.util.lighten_color`)."""
+
+ALIGN_FILL_DIM_QRY: float = 0.6
+"""Tint of colors of filled loci complete in query-trimmed but not query-reference-trimmed alignments (see
+:func:`pav3.fig.util.tint_color`, 1.0 is the haplotype color). Lightening dark colors instead brightens them."""
+
+ALIGN_FILL_DIM_NONE: float = FILTER_LIGHTEN
+"""Lighten colors of filled loci not complete in query-trimmed alignments (the level of filtered records)."""
+
+CPX_STRUCT_COLOR: dict[str, tuple[float, float, float]] = {
+    'DEL': (1.0, 0.6, 0.6),
+    'NML': (0.8, 0.8, 0.8),
+    'DUP': (0.0, 0.2, 0.9),
+    'INV': (0.0, 0.55, 0.1),
+    'MIX': (0.45, 0.05, 0.6),
+}
+"""Complex variant structure track colors by structure type. DEL and NML are fixed, others are tinted by copy number
+(:const:`CPX_STRUCT_INTENSITY`)."""
+
+CPX_STRUCT_MAX_LEVEL: int = 4
+"""Copy number of the darkest complex variant structure color. Higher copy numbers share it."""
+
+CPX_STRUCT_INTENSITY: dict[int, float] = {
+    1: 0.35,
+    2: 0.55,
+    3: 0.8,
+    4: 1.0,
+}
+"""Tint of complex variant structure colors (DUP, INV, MIX) by copy number, from pale for one copy to the base color in
+:const:`CPX_STRUCT_COLOR` for :const:`CPX_STRUCT_MAX_LEVEL` or more copies (see :func:`pav3.fig.util.tint_color`)."""

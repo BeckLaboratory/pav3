@@ -7,7 +7,7 @@ track_score	TRUE	uint	score	Score	Score
 strand	TRUE	char[1]	strand	Strand	Orientation of the variant relative to the reference
 pos_thick	TRUE	uint	thickStart	Coding region start	Coding region start
 end_thick	TRUE	uint	thickEnd	Coding region end	Coding region end
-color	TRUE	uint	reserved	"Blue (insertion), red (deletion), green (inversion)"	"Blue (insertion), red (deletion), green (inversion)"
+color	TRUE	uint	reserved	Variant type color	"Blue (insertion), red (deletion), green (inversion), magenta (duplication), black (complex); complex variant segments are blue (inserted), magenta (duplicated), or green (inverted duplicated); lighter if filtered"
 filter	FALSE	lstring	filter	Variant filters	Comma-separated list of filters applied to this record or empty if the record was not filtered
 asm_name	FALSE	lstring	assembly	Assembly	Assembly (sample) name
 hap	FALSE	string	haplotype	Haplotype	Haplotype variant was discovered on
@@ -21,15 +21,17 @@ inv_inner	FALSE	lstring	invInner	INV coordinates	Inner (actual) inversion coordi
 inv_outer	FALSE	lstring	invOuter	INV and flanking repeats	Outer inversion coordinates including flanking inverted repeats
 call_source	FALSE	string	callSrc	Call source	PAV caller reporting this variant
 var_score	FALSE	float	varScore	Variant score	Score assigned by the PAV score model
-var_index	FALSE	int	varIndex	Variant index	Unique index of this variant within the callset it was called in
+var_index	FALSE	uint	varIndex	Variant index	Unique index of this variant within the callset it was called in
+var_index_source	FALSE	string	varIdxSrc	Variant source	"Source of the variant index: inter (large variants), intra_snv, intra_insdel, intra_inv (intra-alignment), inner_snv, inner_insdel (called on remapped insertion records), or derived"
 templ_res	FALSE	string	templRes	Templ. resolved	"True if templated sites are resolved, False if large regions of the variant are unaligned"
 align_source	FALSE	lstring	alignSource	Align source	Comma-separated list of alignment record indexes supporting this variant
 seg	FALSE	lstring	seg	Segments	"Comma-separated list of variant segments formatted as ""chrom:pos-end(strand)>qry_id:qry_pos-qry_end"""
-dup	FALSE	lstring	dup	Dup loc	"Comma-separated list of duplicated loci formatted as ""chrom:pos-end(strand)"""
+dup	FALSE	lstring	dup	Dup loc	"Comma-separated list of duplicated loci formatted as ""chrom:pos-end(strand)"", with "",TD"" after the strand for tandem duplications"
 seg_n	FALSE	uint	segN	CPX segments	Number of aligned and unaligned segments in a complex event
 trace_ref	FALSE	lstring	traceRef	CPX REF trace	Reference trace for CPX events
 trace_qry	FALSE	lstring	traceQry	CPX QRY trace	Query trace for CPX events
 cpx_info	FALSE	lstring	cpxInfo	CPX info	Formatted CPX information
+seq_ref_region	FALSE	lstring	seqRefRegion	CPX seq. ref region	Reference region the complex variant sequence replaces
 align_gap	FALSE	string	alignGap	INV align gap bp	"For alignment-truncating INVs, the difference between the aligned (inverted) segment and gap between flanking segments (closer to 0 is a clean INV, high numbers point to complex breakpoints)"
 hom_ref	FALSE	string	homRef	Hom. Ref	"Perfect homology from reference (upstream, downstream)"
 hom_qry	FALSE	string	homQry	Hom. Qry	"Perfect homology from query (upstream, downstream)"

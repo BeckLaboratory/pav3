@@ -186,8 +186,18 @@ pav3 batch tracks
 * `align`: Alignment tables (`results/NAME/align/`). Stops before calling variants.
 * `data_init`: Reference files shared by all assemblies (`data/ref/`).
 * `tracks`: All UCSC tracks (`tracks_var` and `tracks_align`). Requires `bedToBigBed`.
-* `tracks_var`: Variant tracks for each haplotype (`tracks/call_hap/`).
-* `tracks_align`: Alignment tracks (`tracks/align/`).
+* `tracks_var`: Variant tracks for each haplotype (`tracks/call_hap/`): SV and indel insertions and deletions
+  (`sv_insdel`, `indel_insdel`), SNVs (`snv_snv`), inversions and duplications (`sv_invdup`), complex variants and
+  their segments (`sv_cpx`), and the reference structure of complex variants passing filters (`sv_cpxstructpass`)
+  and filtered (`sv_cpxstructfail`).
+* `tracks_align`: Alignment tracks (`tracks/align/`): alignment records (`trim_none`, `trim_qry`, `trim_qryref`),
+  loci of merged records aligned across a gap by PAV (`tracks_align_fill`), and inserted sequence mapped to the
+  reference (`tracks_align_insremap`, assemblies with `ins_remap` only).
+
+Tracks are BigBed files colored by item. Load them with `itemRgb on` (trackDb or custom track line), or the colors are
+not shown. Complex variant structure tracks are a heatmap of copy number across the variant (light red: deleted,
+gray: one copy, blue: duplicated, green: inverted, purple: mixed orientation; darker for more copies), meant to be
+displayed in dense mode.
 
 A target can also be an output file. To run each assembly as an independent job, run `data_init` once, then run one
 job per assembly in the same directory. These jobs can run at the same time without locking each other:

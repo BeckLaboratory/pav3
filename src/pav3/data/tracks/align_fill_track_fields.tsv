@@ -1,0 +1,21 @@
+field	required	type	name	desc	info
+chrom	TRUE	string	chrom	Reference chromosome	Reference chromosome
+pos	TRUE	uint	chromStart	Start position	Start position
+end	TRUE	uint	chromEnd	End position	End position
+id	TRUE	string	name	Locus ID	Filled locus ID
+track_score	TRUE	uint	score	Score	Score
+strand	TRUE	char[1]	strand	Strand	Strand of the merged alignment record
+pos_thick	TRUE	uint	thickStart	Coding region start	Coding region start
+end_thick	TRUE	uint	thickEnd	Coding region end	Coding region end
+color	TRUE	uint	reserved	Hap color	"Color by haplotype, dimmed slightly if not complete in query-reference-trimmed alignments and fully if not complete in query-trimmed alignments"
+asm_name	FALSE	lstring	asmName	Assembly	Assembly name
+hap	FALSE	lstring	hap	Haplotype	Haplotype
+align_index	FALSE	uint	recordIndex	Record index	Alignment index of the merged record
+merge_pass	FALSE	uint	mergePass	Merge pass	Merge pass that filled the locus (1 or 2)
+flank_up	FALSE	string	flankUp	Upstream record	Alignment index of the pre-merge record flanking the locus upstream (lower query coordinates)
+flank_dn	FALSE	string	flankDn	Downstream record	Alignment index of the pre-merge record flanking the locus downstream (higher query coordinates)
+trim_status	FALSE	string	trimStatus	Trim status	"Most-trimmed alignments containing the whole locus: QRYREF (query-reference trimmed), QRY (query trimmed), or NONE (untrimmed only)"
+len_ref	FALSE	uint	lenRef	Ref length	Reference bases in the locus (0 for a locus where the flanking records overlap on the reference)
+len_qry	FALSE	uint	lenQry	Qry length	Query bases in the locus
+filter	FALSE	lstring	filter	Align filters	Comma-separated list of filters on the merged record
+qry_region	FALSE	lstring	qryRegion	Query region	Location of the locus in the assembly
