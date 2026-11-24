@@ -62,6 +62,10 @@ def _as_fields(as_lines: list[str]) -> list[str]:
     return [line.split()[1].rstrip(';') for line in as_lines[3:-1]]
 
 
+def _as_types(as_lines: list[str]) -> list[str]:
+    return [line.split()[0] for line in as_lines[3:-1]]
+
+
 def _var_color(vartype: str, is_pass: bool) -> str:
     color = fig_const.COLOR_VARTYPE[vartype]
     return fig_util.color_to_ucsc_string(
@@ -404,6 +408,36 @@ def test_cpx(tmp_path):
     for chrom in ('chr1', 'chr2'):
         pos_list = df.filter(pl.col('chrom') == chrom)['pos'].cast(pl.Int64).to_list()
         assert pos_list == sorted(pos_list)
+
+
+def test_cpx_long_subtype(tmp_path):
+    """A complex variant subtype longer than 255 characters (bedToBigBed's limit for "string" fields)."""
+    path_cpx, path_seg = _cpx_tables(tmp_path)
+
+    subtype = ':'.join(['DEL', 'INV'] * 50)
+
+    pl.read_parquet(path_cpx).with_columns(
+        pl.when(pl.col('id') == CPX_A)
+        .then(pl.lit(subtype))
+        .otherwise(pl.col('varsubtype'))
+        .alias('varsubtype')
+    ).write_parquet(path_cpx)
+
+    chunk_iter, as_lines = tracks.call_hap_cpx(
+        {'asm_name': 'S1', 'hap': 'h1', 'callset_path_cpx': path_cpx, 'callset_path_segment': path_seg,
+         'varclass': 'sv', 'vartype': 'cpx'},
+        df_fai=DF_FAI,
+    )
+
+    df = _collect(chunk_iter)
+
+    assert len(subtype) > 255
+    assert _by_id(df)[CPX_A]['varsubtype'] == subtype
+    assert len(df.columns) == len(_as_types(as_lines))
+
+    for col, as_type, as_name in zip(df.columns, _as_types(as_lines), _as_fields(as_lines)):
+        if as_type == 'string':
+            assert df[col].str.len_chars().max() <= 255, f'Field {as_name} exceeds 255 characters'
 
 
 #

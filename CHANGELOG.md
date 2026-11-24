@@ -228,6 +228,8 @@ https://common-changelog.org/
   `anchorProp`).
 - The variant index field of variant tracks is unsigned (`varIndex`), matching the variant tables.
 - Complex variant records with no reference context showed an empty subtype instead of `.` in tracks.
+- Complex variant tracks failed in `bedToBigBed` when a subtype was longer than 255 characters. The subtype field of
+  variant tracks (`varSubtype`) is now `lstring`.
 - Complex variant reference traces lost every deleted interval on a chromosome whose first alignment record starts at
   position 0 (common with T2T references): the depth table built with a FASTA index (`align_depth_table`) dropped all
   depth-0 intervals of such a chromosome instead of only the leading one. A `DEL:NML:DEL` complex variant was written as

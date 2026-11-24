@@ -12,7 +12,7 @@ filter	FALSE	lstring	filter	Variant filters	Comma-separated list of filters appl
 asm_name	FALSE	lstring	assembly	Assembly	Assembly (sample) name
 hap	FALSE	string	haplotype	Haplotype	Haplotype variant was discovered on
 vartype	FALSE	string	varType	Var. type	Variant type
-varsubtype	FALSE	string	varSubtype	Var. subtype	Variant subtype
+varsubtype	FALSE	lstring	varSubtype	Var. subtype	Variant subtype
 varlen	FALSE	uint	varLen	Length	Variant length
 ref	FALSE	string	ref	Ref	Reference base/sequence (SNVs)
 alt	FALSE	string	alt	Alt	Variant base/sequence (SNVs)
