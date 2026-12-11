@@ -21,16 +21,11 @@ from enum import StrEnum
 from typing import Any, Optional
 
 from agglovar.align import op
-from agglovar.align.score import (
-    AFFINE_SCORE_GAP,
-    AFFINE_SCORE_MATCH,
-    AFFINE_SCORE_MISMATCH,
-    AffineScoreModel,
-    ScoreModel,
-    get_score_model,
-)
+from agglovar.align.score import AffineScoreModel, ScoreModel
 import numpy as np
 
+from .. import const
+from ..params import get_score_model
 from . import _kernel
 
 DEFAULT_MAX_CELLS: int = 200_000_000
@@ -267,14 +262,15 @@ class PAVAligner:
     @classmethod
     def from_params(
             cls,
-            match: float = AFFINE_SCORE_MATCH,
-            mismatch: float = AFFINE_SCORE_MISMATCH,
-            gap: tuple[tuple[float, float], ...] = AFFINE_SCORE_GAP,
+            match: float = const.DEFAULT_ALIGN_SCORE_MATCH,
+            mismatch: float = const.DEFAULT_ALIGN_SCORE_MISMATCH,
+            gap: tuple[tuple[float, float], ...] = const.DEFAULT_ALIGN_SCORE_GAP,
             **kwargs: Any,
     ) -> 'PAVAligner':
         """Create an aligner from score parameters.
 
-        Penalties may be given as positive or negative values (signs are set by the score model).
+        Penalties may be given as positive or negative values (signs are set by the score model). Other score model
+        parameters take PAV's defaults (:const:`pav3.const.DEFAULT_ALIGN_SCORE_PARAMS`).
 
         :param match: Match score.
         :param mismatch: Mismatch penalty.
@@ -285,11 +281,12 @@ class PAVAligner:
         :returns: An aligner.
         """
         return cls(
-            AffineScoreModel(
-                score_match=match,
-                score_mismatch=mismatch,
-                score_affine_gap=tuple(tuple(piece) for piece in gap),
-            ),
+            AffineScoreModel(**{
+                **const.DEFAULT_ALIGN_SCORE_PARAMS,
+                'score_match': match,
+                'score_mismatch': mismatch,
+                'score_affine_gap': tuple(tuple(piece) for piece in gap),
+            }),
             **kwargs,
         )
 

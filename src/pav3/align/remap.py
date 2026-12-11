@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from agglovar.align import op
-from agglovar.align.score import ScoreModel, get_score_model
+from agglovar.align.score import ScoreModel
 import numpy as np
 import polars as pl
 import pysam
@@ -63,6 +63,7 @@ import pysam
 from .. import const, schema
 from ..seq import rev_compl
 from ..aligner.seed import AlignSeed, MinimizerOcc
+from ..params import get_score_model
 from .lcmodel import LCAlignModel
 from .records import check_record
 from .tables import add_records, finalize_records, next_align_index, qry_order_expr

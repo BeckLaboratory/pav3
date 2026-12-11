@@ -15,13 +15,13 @@ events and the outcome depends only on the trimming preferences:
 from pathlib import Path
 
 from agglovar.align import op
-from agglovar.align.score import get_score_model
 import numpy as np
 import polars as pl
 import pytest
 
 from pav3.align.tables import sam_to_align_table
 from pav3.align.trim import trim_alignments_qry, trim_alignments_ref
+from pav3.params import get_score_model
 
 QRY_LEN = 2000
 

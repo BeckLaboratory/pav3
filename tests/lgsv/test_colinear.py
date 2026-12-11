@@ -7,7 +7,6 @@ anchors for variants between records of A..E.
 from pathlib import Path
 from types import SimpleNamespace
 
-from agglovar.align.score import get_score_model
 import numpy as np
 import polars as pl
 import pysam
@@ -19,6 +18,7 @@ from pav3.const import DEFAULT_LG_GAP_SCALE
 from pav3.lgsv.call import call_from_align
 from pav3.lgsv.chain import ColinearRanges, get_chain_set, is_colinear
 from pav3.lgsv.resources import CallerResources
+from pav3.params import get_score_model
 from pav3.seq import rev_compl
 
 MIN_ANCHOR_SCORE = 100.0

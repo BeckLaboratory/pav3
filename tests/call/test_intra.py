@@ -1,8 +1,9 @@
 """Tests for Polars patterns that intra-alignment variant calling relies on (pav3.call.intra)."""
 
-from agglovar.align.score import get_score_model
 import numpy as np
 import polars as pl
+
+from pav3.params import get_score_model
 
 
 def test_var_score_expr_yields_float32():

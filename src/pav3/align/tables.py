@@ -20,7 +20,7 @@ __all__ = [
 ]
 
 from agglovar.align import op
-from agglovar.align.score import ScoreModel, get_score_model
+from agglovar.align.score import ScoreModel
 import logging
 import numpy as np
 from pathlib import Path
@@ -31,6 +31,7 @@ from typing import Iterable, Optional
 from .. import const, schema
 
 from ..io import SamStreamer
+from ..params import get_score_model
 from ..region import Region
 from ..seq import region_seq_fasta, rev_compl
 

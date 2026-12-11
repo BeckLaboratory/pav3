@@ -16,8 +16,10 @@ import inspect
 from typing import Any, Callable, Iterable, Optional
 
 from agglovar.align import op
-from agglovar.align.score import ScoreModel, get_score_model
+from agglovar.align.score import ScoreModel
 import polars as pl
+
+from ..params import get_score_model
 
 # Features PAV saves to alignment tables
 ALIGN_TABLE_COLUMNS = (

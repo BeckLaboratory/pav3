@@ -140,7 +140,7 @@ rule align_tables:
             df_qry_fai = agglovar.fa.read_fai(qry_fai_filename, name='qry_id')
 
             # Get score and LC models
-            score_model = agglovar.align.score.get_score_model(pav_params.align_score_model)
+            score_model = pav3.params.get_score_model(pav_params.align_score_model)
             lc_model = pav3.align.lcmodel.get_model(pav_params.lc_model)
 
             def check_bases(df, what, expr=None):

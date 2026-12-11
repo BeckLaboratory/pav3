@@ -8,7 +8,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import agglovar
-from agglovar.align.score import get_score_model
 import numpy as np
 import polars as pl
 import pysam
@@ -26,7 +25,7 @@ from pav3.kde import KdeTruncNorm
 from pav3.lgsv import remap as lg_remap
 from pav3.lgsv.interval import RemapInsInterval
 from pav3.lgsv.resources import CallerResources
-from pav3.params import PavParams
+from pav3.params import PavParams, get_score_model
 from pav3.seq import rev_compl
 
 MIN_MAPQ = 20

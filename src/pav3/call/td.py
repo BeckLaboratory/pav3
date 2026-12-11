@@ -95,13 +95,14 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Optional
 
-from agglovar.align.score import ScoreModel, get_score_model
+from agglovar.align.score import ScoreModel
 import polars as pl
 import pysam
 
 from .. import const, schema
 from ..align.remap import INS_LINK_SCHEMA, ins_link_exprs
 from ..aligner import AlignMode, PAVAligner
+from ..params import get_score_model
 from ..seq import rev_compl
 from .expr import ins_dup_subtype_expr
 

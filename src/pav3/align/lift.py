@@ -114,7 +114,7 @@ class LiftRange(NamedTuple):
 
         :returns: Operation character or None if the operation is unknown.
         """
-        return op.OP_CHAR.get(self.qp_code, None)
+        return op.OP_CHAR.get(self.op_code, None)
 
     @property
     def is_aligned(self) -> bool:

@@ -211,8 +211,14 @@ https://common-changelog.org/
 
 ### Removed
 - **Breaking:** Modules `pav3.align.op` and `pav3.align.score` moved to agglovar. Import `agglovar.align.op` and
-  `agglovar.align.score` instead. Score defaults and score model strings parse to the same models; see the agglovar
-  changelog for API differences.
+  `agglovar.align.score` instead; see the agglovar changelog for API differences. PAV keeps its own score model
+  defaults (`pav3.const.DEFAULT_ALIGN_SCORE_PARAMS`), and `pav3.params.get_score_model()` uses them when no model is
+  given and for parameters a model string leaves out (including `align_score_model` and `align_merge_zdrop_model`
+  strings in the configuration), so a change to agglovar's defaults does not change PAV's models. Models are
+  unchanged.
+- Unused configuration parameters `inv_max_overlap`, `inv_repeat_match_prop`, and `inv_min_kmer_run`, and constants
+  `INV_MIN_INV_KMER_RUN` and `INV_REPEAT_MATCH_PROP`. Nothing read them, and configurations that set them are still
+  accepted.
 - **Breaking:** Reference trace smoothing for complex variants (parameter `lg_smooth_segments`). Complex variant
   subtypes (`varsubtype`) are the full reference trace (`trace_ref` without lengths). Smoothing removed features
   shorter than 5% of the variant length from the subtype, so large calls lost large features (in three test samples,
@@ -225,6 +231,7 @@ https://common-changelog.org/
   (`TRIMQRY`, `TRIMREF`), so redundant records could each give a passing call for the same inversion. An inversion is
   now filtered if trimming removed the query base at the center of the inverted region, so when two records call the
   same inversion, one call passes.
+- `LiftRange.op_char` in `pav3.align.lift` read a nonexistent attribute (`qp_code`) instead of `op_code`.
 - Complex variant tracks drew inserted sequence at the far end of the previous segment, usually an anchor, instead of
   at the breakpoint. Markers were a median of 27-37 kbp from the variant, and 1.7-3.4 Mbp for complex variants called
   over remapped insertions, whose anchors are the two halves of one alignment record.

@@ -3,7 +3,6 @@
 from pathlib import Path
 
 from agglovar.align import op
-from agglovar.align.score import get_score_model
 import mappy
 import numpy as np
 import polars as pl
@@ -15,6 +14,7 @@ from pav3.aligner.mmi import build_mmi, check_mmi, read_mmi_minimizers
 from pav3.aligner.seed import (
     REF_SEED_SCHEMA, SEED_HIT_SCHEMA, SEED_SCHEMA, SEED_SUMMARY_SCHEMA, AlignSeed, MinimizerOcc,
 )
+from pav3.params import get_score_model
 
 _BASES = np.array(list('ACGT'))
 

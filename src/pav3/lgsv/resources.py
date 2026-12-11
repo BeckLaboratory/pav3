@@ -10,12 +10,12 @@ from typing import Optional, TextIO, Any
 import sys
 
 import agglovar
-from agglovar.align.score import ScoreModel, get_score_model
+from agglovar.align.score import ScoreModel
 
 from ..align.lift import AlignLift
 from ..aligner import AlignMode, PAVAligner
 from ..io import NullWriter
-from ..params import PavParams
+from ..params import PavParams, get_score_model
 from ..seq import LRUSequenceCache
 from ..kde import Kde, KdeTruncNorm
 

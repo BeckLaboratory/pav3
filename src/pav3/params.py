@@ -13,6 +13,7 @@ __all__ = [
     'format_config_md',
     'get_align_params',
     'get_perf_log_interval',
+    'get_score_model',
 ]
 
 from dataclasses import dataclass
@@ -22,7 +23,8 @@ import sys
 import textwrap
 from typing import Any, Optional, TextIO
 
-from agglovar.align.score import DEFAULT_ALIGN_SCORE_MODEL
+import agglovar.align.score
+from agglovar.align.score import ScoreModel
 
 from . import const
 from .util import as_bool
@@ -443,9 +445,10 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
                     'filter, so their variants are filtered and their regions are not callable. Set to 0 to disable.'
     ),
     _ConfigParamElement(
-        'align_score_model', 'str', DEFAULT_ALIGN_SCORE_MODEL,
-        description='Default alignment score model as a string argument to agglovar.align.score.get_score_model(). '
-                    'These parameters are also used for scoring large variants.',
+        'align_score_model', 'str', const.DEFAULT_ALIGN_SCORE_MODEL,
+        description='Alignment score model as a string argument to agglovar.align.score.get_score_model(). '
+                    'These parameters are also used for scoring large variants. Parameters missing from the '
+                    'string take PAV\'s defaults (the values in the default model).',
         advanced=True
     ),
     _ConfigParamElement(
@@ -510,7 +513,7 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
         'align_merge_zdrop_model', 'str', const.DEFAULT_ALIGN_MERGE_ZDROP_MODEL,
         description='Score model for the Z-drop test when merging alignment records (see "align_merge_zdrop"), as a '
                     'string argument to agglovar.align.score.get_score_model(). The default is minimap2 "asm20" '
-                    'scoring.',
+                    'scoring. Parameters missing from the string take PAV\'s defaults (see "align_score_model").',
         advanced=True
     ),
     _ConfigParamElement(
@@ -647,9 +650,6 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
         'inv_sig_merge_flank', 'int', 1000,
         description='Merge windows within this many bp.'
     ),
-    _ConfigParamElement('inv_max_overlap', 'float', 0.2,
-                        min=0.0, max=1.0,
-                        description='Maximum allowed reciprocal overlap between inversions in the same haplotype.'),
 
     # Inversions
     _ConfigParamElement(
@@ -685,17 +685,6 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
     _ConfigParamElement(
         'inv_max_ref_kmer_count', 'int', const.INV_MAX_REF_KMER_COUNT,
         description='If canonical reference k-mers have a higher count than this, they are discarded.',
-        advanced=True
-    ),
-    _ConfigParamElement(
-        'inv_repeat_match_prop', 'float', const.INV_REPEAT_MATCH_PROP,
-        description='When scoring INV structures, give a bonus to inverted repeats that are similar in size '
-                    'scaled by this factor.',
-        advanced=True
-    ),
-    _ConfigParamElement(
-        'inv_min_kmer_run', 'int', const.INV_MIN_INV_KMER_RUN,
-        description='Minimum continuous run of strictly inverted k-mers.',
         advanced=True
     ),
     _ConfigParamElement(
@@ -883,3 +872,20 @@ def get_perf_log_interval(val: Any) -> int:
         raise ValueError(f'Illegal value for perf_log: {val} (seconds between snapshots must be 0 or greater)')
 
     return val
+
+
+def get_score_model(
+        score_model: Optional[str | ScoreModel] = None
+) -> ScoreModel:
+    """Get an alignment score model with PAV's defaults.
+
+    Parameters a model string leaves out, or all parameters if no model is given, take PAV's defaults
+    (:const:`pav3.const.DEFAULT_ALIGN_SCORE_PARAMS`) instead of agglovar's, so a change to agglovar's defaults does
+    not change PAV's models.
+
+    :param score_model: Score model object (returned as it is), a string argument to
+        :func:`agglovar.align.score.get_score_model`, or None or an empty string for PAV's default model.
+
+    :returns: A score model.
+    """
+    return agglovar.align.score.get_score_model(score_model, defaults=const.DEFAULT_ALIGN_SCORE_PARAMS)

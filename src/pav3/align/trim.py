@@ -39,10 +39,11 @@ __all__ = [
 from typing import Any, Optional
 
 from agglovar.align import op
-from agglovar.align.score import ScoreModel, get_score_model
+from agglovar.align.score import ScoreModel
 import numpy as np
 import polars as pl
 
+from ..params import get_score_model
 from .features import FeatureGenerator
 from .tables import qry_order_expr, check_table
 

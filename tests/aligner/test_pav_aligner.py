@@ -8,7 +8,7 @@ recurrences used by the aligner.
 from pathlib import Path
 
 from agglovar.align import op
-from agglovar.align.score import AffineScoreModel, get_score_model
+from agglovar.align.score import AffineScoreModel
 import numpy as np
 import polars as pl
 import pysam
@@ -16,6 +16,7 @@ import pytest
 
 from pav3.align.records import check_matched_bases, check_record
 from pav3.aligner import AlignMode, AlignSizeError, PAVAligner
+from pav3.params import get_score_model
 from pav3.seq import rev_compl
 
 SCORE_MODELS = {
@@ -246,6 +247,8 @@ def test_from_params():
 
     assert aligner.score_model == SCORE_MODELS['single']
     assert aligner.mode == AlignMode.LOCAL
+
+    assert PAVAligner.from_params().score_model == get_score_model()
 
 
 def test_parameter_errors():

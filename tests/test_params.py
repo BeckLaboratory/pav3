@@ -1,13 +1,14 @@
-"""Tests for filter and merge configuration defaults."""
+"""Tests for configuration defaults (filters, merging, and score models)."""
 from __future__ import annotations
 
+from agglovar.align.score import AffineScoreModel
 import polars as pl
 import pytest
 
 from pav3 import const
 from pav3.align.lcmodel import get_model
 from pav3.align.lcmodel._lcmodel_null import LCAlignModelNull
-from pav3.params import PavParams
+from pav3.params import PavParams, get_score_model
 from pav3.pipeline import get_override_config
 from pav3.workflow.call import get_merge_params
 
@@ -135,3 +136,66 @@ def test_align_merge_params():
     for key, val in (('align_merge_max_gap', -1), ('align_merge_flank', 0), ('align_merge_zdrop', -1.0)):
         with pytest.raises(ValueError):
             _ = getattr(PavParams('asm', {key: val}), key)
+
+
+def test_score_model_default():
+    """The default score model is built from PAV's constants and is used when no model is given."""
+    model = get_score_model()
+
+    assert model == get_score_model('') == get_score_model(const.DEFAULT_ALIGN_SCORE_MODEL)
+    assert get_score_model(model) is model
+    assert PavParams('asm', {}).align_score_model == const.DEFAULT_ALIGN_SCORE_MODEL
+
+    assert model.score_match == const.DEFAULT_ALIGN_SCORE_MATCH
+    assert model.score_mismatch == -const.DEFAULT_ALIGN_SCORE_MISMATCH
+    assert model.score_affine_gap == tuple(
+        (-gap_open, -gap_extend) for gap_open, gap_extend in const.DEFAULT_ALIGN_SCORE_GAP
+    )
+    assert model.score_template_switch == const.DEFAULT_ALIGN_SCORE_TS[0] * model.gap(const.DEFAULT_ALIGN_SCORE_TS[1])
+    assert model.mul_off_variant == const.DEFAULT_ALIGN_SCORE_OFF_VARIANT
+
+
+def test_score_model_params_complete():
+    """The default parameters cover every agglovar score model parameter, so agglovar's defaults never fill one in."""
+    # Model attributes are its constructor arguments (the @immutable decorator hides the constructor signature)
+    assert set(const.DEFAULT_ALIGN_SCORE_PARAMS) == set(vars(AffineScoreModel()))
+
+
+def test_score_model_partial_string():
+    """Parameters a model string leaves out take PAV's defaults, and the template switch follows the string's gap."""
+    model = get_score_model('affine::match=1,mismatch=4,gap=6:2;26:1')
+    default_model = get_score_model()
+
+    assert model.score_match == 1.0
+    assert model.score_affine_gap == ((-6.0, -2.0), (-26.0, -1.0))
+    assert model.score_template_switch == const.DEFAULT_ALIGN_SCORE_TS[0] * model.gap(const.DEFAULT_ALIGN_SCORE_TS[1])
+    assert model.mul_off_variant == const.DEFAULT_ALIGN_SCORE_OFF_VARIANT
+
+    assert get_score_model('affine::match=3').score_mismatch == default_model.score_mismatch
+    assert get_score_model('affine::match=3').score_affine_gap == default_model.score_affine_gap
+
+
+def test_score_model_pav_defaults_over_agglovar(monkeypatch):
+    """Missing parameters take PAV's defaults, not agglovar's (defaults set here differ from agglovar's)."""
+    pav_defaults = {
+        'score_match': 3.0,
+        'score_mismatch': 7.0,
+        'score_affine_gap': ((5.0, 3.0),),
+        'score_template_switch': (2.0, 10),
+        'mul_off_variant': 4.0,
+    }
+
+    expected = AffineScoreModel(**pav_defaults)
+    assert expected != AffineScoreModel()
+
+    monkeypatch.setattr(const, 'DEFAULT_ALIGN_SCORE_PARAMS', pav_defaults)
+
+    assert get_score_model() == get_score_model('') == get_score_model('affine::') == expected
+
+    model = get_score_model('affine::match=1')
+
+    assert model.score_match == 1.0
+    assert model.score_mismatch == -7.0
+    assert model.score_affine_gap == ((-5.0, -3.0),)
+    assert model.score_template_switch == 2.0 * model.gap(10)
+    assert model.mul_off_variant == 4.0

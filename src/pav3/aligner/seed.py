@@ -64,12 +64,13 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 from agglovar.align import op
-from agglovar.align.score import ScoreModel, get_score_model
+from agglovar.align.score import ScoreModel
 import numpy as np
 import polars as pl
 import pysam
 
 from .. import schema
+from ..params import get_score_model
 from . import _seed_kernel as _kernel
 from .mmi import MmiInfo, iter_mmi_buckets, read_mmi_info
 

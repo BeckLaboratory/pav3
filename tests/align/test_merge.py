@@ -7,7 +7,6 @@ operations outside the gaps), builds the untrimmed and query-trimmed alignment t
 from pathlib import Path
 
 from agglovar.align import op
-from agglovar.align.score import get_score_model
 import numpy as np
 import polars as pl
 import pysam
@@ -20,6 +19,7 @@ from pav3.align.merge import (
 from pav3.align.records import check_matched_bases, check_record
 from pav3.align.tables import add_records, sam_to_align_table
 from pav3.align.trim import trim_alignments_qry
+from pav3.params import get_score_model
 from pav3.seq import rev_compl
 
 MIN_MAPQ = 20

@@ -25,7 +25,6 @@ from typing import Optional
 
 import agglovar
 from agglovar.align import op
-from agglovar.align.score import get_score_model
 import Bio.Seq
 import Bio.SeqIO
 import numpy as np
@@ -39,7 +38,7 @@ from ..inv import cluster_table, get_inv_row, try_intra_region
 from ..io import NullContext, TempDirContainer
 from ..kde import KdeTruncNorm
 from ..region import Region
-from ..params import PavParams
+from ..params import PavParams, get_score_model
 from ..seq import LRUSequenceCache
 
 from . import expr

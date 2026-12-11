@@ -1,6 +1,7 @@
 """Program constants."""
 
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Mapping
 
 __all__ = [
     'FILTER_REASON',
@@ -12,6 +13,13 @@ __all__ = [
     'DEFAULT_LG_TRACE_MERGE_PROP',
     'DEFAULT_LG_TRACE_TRIM_LEN',
     'DEFAULT_LG_TRACE_TRIM_PROP',
+    'DEFAULT_ALIGN_SCORE_MATCH',
+    'DEFAULT_ALIGN_SCORE_MISMATCH',
+    'DEFAULT_ALIGN_SCORE_GAP',
+    'DEFAULT_ALIGN_SCORE_TS',
+    'DEFAULT_ALIGN_SCORE_OFF_VARIANT',
+    'DEFAULT_ALIGN_SCORE_PARAMS',
+    'DEFAULT_ALIGN_SCORE_MODEL',
     'DEFAULT_ALIGN_MERGE',
     'DEFAULT_ALIGN_MERGE_MAX_GAP',
     'DEFAULT_ALIGN_MERGE_FLANK',
@@ -49,13 +57,11 @@ __all__ = [
     'INV_EXPAND_FACTOR',
     'INV_REGION_LIMIT',
     'INV_MIN_KMERS',
-    'INV_MIN_INV_KMER_RUN',
     'INV_MIN_QRY_REF_PROP',
     'INV_MIN_EXPAND_COUNT',
     'INV_MAX_REF_KMER_COUNT',
     'INV_KDE_BANDWIDTH',
     'INV_KDE_TRUNC_Z',
-    'INV_REPEAT_MATCH_PROP',
     'INV_KDE_FUNC',
 ]
 
@@ -123,6 +129,41 @@ variant (see DEFAULT_LG_TRACE_TRIM_LEN).
 #
 # Align parameters
 #
+
+# Score model defaults are PAV's own. pav3.params.get_score_model() fills parameters a score model string leaves out
+# from DEFAULT_ALIGN_SCORE_PARAMS, so a change to agglovar's defaults does not change PAV's models.
+
+DEFAULT_ALIGN_SCORE_MATCH: float = 2.0
+"""Match score of the default alignment score model (minimap2 2.26 default)."""
+
+DEFAULT_ALIGN_SCORE_MISMATCH: float = 4.0
+"""Mismatch penalty of the default alignment score model (minimap2 2.26 default)."""
+
+DEFAULT_ALIGN_SCORE_GAP: tuple[tuple[float, float], ...] = ((4.0, 2.0), (24.0, 1.0))
+"""Gap (open, extend) penalties of the default alignment score model, one per affine piece (minimap2 2.26 default)."""
+
+DEFAULT_ALIGN_SCORE_TS: tuple[float, int] = (1.0, 50)
+"""Template switch penalty as (multiplier, gap size): the penalty of one 50 bp gap in the same score model."""
+
+DEFAULT_ALIGN_SCORE_OFF_VARIANT: float = 2.0
+"""Multiplier for scored features incompatible with a variant type (e.g. a reference gap at an insertion site)."""
+
+DEFAULT_ALIGN_SCORE_PARAMS: Mapping[str, Any] = MappingProxyType({
+    'score_match': DEFAULT_ALIGN_SCORE_MATCH,
+    'score_mismatch': DEFAULT_ALIGN_SCORE_MISMATCH,
+    'score_affine_gap': DEFAULT_ALIGN_SCORE_GAP,
+    'score_template_switch': DEFAULT_ALIGN_SCORE_TS,
+    'mul_off_variant': DEFAULT_ALIGN_SCORE_OFF_VARIANT,
+})
+"""Default alignment score model parameters keyed by agglovar AffineScoreModel argument name. Fills every parameter a
+score model string leaves out (`defaults` argument to :func:`agglovar.align.score.get_score_model`)."""
+
+DEFAULT_ALIGN_SCORE_MODEL: str = (
+    f'affine::match={DEFAULT_ALIGN_SCORE_MATCH},mismatch={DEFAULT_ALIGN_SCORE_MISMATCH},'
+    f'gap={";".join(f"{gap_open}:{gap_extend}" for gap_open, gap_extend in DEFAULT_ALIGN_SCORE_GAP)},'
+    f'ts=({DEFAULT_ALIGN_SCORE_TS[0]}:{DEFAULT_ALIGN_SCORE_TS[1]}),off_var={DEFAULT_ALIGN_SCORE_OFF_VARIANT}'
+)
+"""Default alignment score model (string argument to :func:`pav3.params.get_score_model`)."""
 
 DEFAULT_ALIGN_TRIM_MAX_DEPTH = 20
 """Default maximum depth for alignments before applying the DEPTH filter."""
@@ -315,9 +356,6 @@ Minimum number of k-mers with a distinct state (sum of FWD, FWDREV, and REV). St
 filtering uninformative and high-count k-mers.
 """
 
-INV_MIN_INV_KMER_RUN: int = 100
-"""States must have a continuous run of this many strictly inverted k-mers"""
-
 INV_MIN_QRY_REF_PROP: float = 0.6
 """
 The query and reference region sizes must be within this factor (reciprocal) or the event is likely unbalanced
@@ -338,9 +376,6 @@ INV_KDE_BANDWIDTH: float = 100.0
 
 INV_KDE_TRUNC_Z: float = 3.0
 """Convolution KDE truncated normal at Z (in standard normal, scaled by bandwidth)"""
-
-INV_REPEAT_MATCH_PROP: float = 0.15
-"""When scoring INV structures, give a bonus to inverted repeats that are similar in size scaled by this factor"""
 
 INV_KDE_FUNC: float | str = 'auto'
 """Inversion convolution method.

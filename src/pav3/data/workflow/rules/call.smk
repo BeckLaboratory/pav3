@@ -479,7 +479,7 @@ rule call_ins_remap:
 
             df_qry_fai = agglovar.fa.read_fai(qry_fai_filename, name='qry_id')
 
-            score_model = agglovar.align.score.get_score_model(pav_params.align_score_model)
+            score_model = pav3.params.get_score_model(pav_params.align_score_model)
             lc_model = pav3.align.lcmodel.get_model(pav_params.lc_model)
 
             # Remapped records take the columns of the alignment tables and are numbered after their highest index
@@ -568,7 +568,7 @@ rule call_inter:
             ref_fa_filename, ref_fai_filename = pav3.pipeline.expand_fofn(input.ref_fofn)[:2]
             qry_fa_filename, qry_fai_filename = pav3.pipeline.expand_fofn(input.qry_fofn)[:2]
 
-            score_model = agglovar.align.score.get_score_model(pav_params.align_score_model)
+            score_model = pav3.params.get_score_model(pav_params.align_score_model)
 
             min_anchor_score = pav3.lgsv.chain.get_min_anchor_score(pav_params.min_anchor_score, score_model)
 
