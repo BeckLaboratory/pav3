@@ -9,14 +9,13 @@ __all__ = [
 import collections
 from typing import Any
 
+from agglovar.align import op
 import Bio.Seq
 import numpy as np
 import polars as pl
 import pysam
 
 from ..seq import seq_len
-
-from . import op
 
 
 def check_record(

@@ -20,10 +20,12 @@ __all__ = [
     'variant_flag_inv'
 ]
 
-import agglovar
 from pathlib import Path
 from typing import Optional
 
+import agglovar
+from agglovar.align import op
+from agglovar.align.score import get_score_model
 import Bio.Seq
 import Bio.SeqIO
 import numpy as np
@@ -32,10 +34,7 @@ import pysam
 
 from .. import const, schema
 
-from ..align import op
-
 from ..align.lift import AlignLift
-from ..align.score import get_score_model
 from ..inv import cluster_table, get_inv_row, try_intra_region
 from ..io import NullContext, TempDirContainer
 from ..kde import KdeTruncNorm

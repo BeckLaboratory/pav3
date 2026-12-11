@@ -8,13 +8,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import agglovar
+from agglovar.align.score import get_score_model
 import numpy as np
 import polars as pl
 import pysam
 import pytest
 
 from pav3.align import remap
-from pav3.align.score import get_score_model
 from pav3.align.tables import sam_to_align_table
 from pav3.align.trim import trim_alignments_qry
 from pav3.aligner.mmi import build_mmi

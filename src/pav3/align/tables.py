@@ -19,6 +19,8 @@ __all__ = [
     'next_align_index',
 ]
 
+from agglovar.align import op
+from agglovar.align.score import ScoreModel, get_score_model
 import logging
 import numpy as np
 from pathlib import Path
@@ -32,12 +34,9 @@ from ..io import SamStreamer
 from ..region import Region
 from ..seq import region_seq_fasta, rev_compl
 
-from . import op
-
 from .features import FeatureGenerator
 from .lcmodel import LCAlignModel, null_model
 from .records import check_record
-from .score import ScoreModel, get_score_model
 
 logger = logging.getLogger(__name__)
 

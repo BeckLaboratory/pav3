@@ -7,10 +7,8 @@ __all__ = [
     'lcmodel',
     'lift',
     'merge',
-    'op',
     'records',
     'remap',
-    'score',
     'tables',
     'trim',
 ]

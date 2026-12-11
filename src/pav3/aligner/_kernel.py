@@ -5,7 +5,7 @@ pieces. Each gap piece ``p`` has an open penalty ``o_p`` and an extend penalty `
 length ``L`` scored by piece ``p`` is ``o_p + e_p * L``. The DP keeps one deletion state (``E_p``) and one insertion
 state (``F_p``) for each piece, and the main state (``H``) takes the maximum over the diagonal and all gap states. The
 best piece is chosen for each gap independently, so the score of a gap of length ``L`` is ``max_p(o_p + e_p * L)``,
-which is exactly :meth:`pav3.align.score.AffineScoreModel.gap`.
+which is exactly :meth:`agglovar.align.score.AffineScoreModel.gap`.
 
 Matrix orientation: Rows (``i``) index the query and columns (``j``) index the reference. A move along a row
 (``j - 1 -> j``) consumes a reference base (deletion, "D"), and a move along a column (``i - 1 -> i``) consumes a
@@ -31,10 +31,9 @@ __all__ = [
     'traceback',
 ]
 
+from agglovar.align import op
 import numpy as np
 from numba import njit
-
-from ..align import op
 
 MODE_GLOBAL: int = 0
 """Both sequences aligned end to end."""

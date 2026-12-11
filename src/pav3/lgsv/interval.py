@@ -15,14 +15,14 @@ __all__ = [
 
 from typing import Any, Optional
 
+from agglovar.align import op
+from agglovar.align.score import ScoreModel
 import Bio.Seq
 import polars as pl
 
 from .. import const, schema
 
-from ..align import op
 from ..align.features import FeatureGenerator
-from ..align.score import ScoreModel
 from ..aligner import AlignSizeError
 from ..region import Region
 

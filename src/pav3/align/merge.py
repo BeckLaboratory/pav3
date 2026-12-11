@@ -62,6 +62,8 @@ from dataclasses import dataclass, field
 from collections.abc import Collection
 from typing import Any, Optional
 
+from agglovar.align import op
+from agglovar.align.score import ScoreModel, get_score_model
 import numpy as np
 import polars as pl
 import pysam
@@ -69,9 +71,7 @@ import pysam
 from .. import const, schema
 from ..seq import rev_compl
 from ..aligner import AlignMode, AlignResult, AlignSizeError, PAVAligner
-from . import op
 from .lcmodel import LCAlignModel
-from .score import ScoreModel, get_score_model
 from .tables import add_records, finalize_records, next_align_index
 from .trim import trim_alignments_qry
 

@@ -26,6 +26,7 @@ import pathlib
 import importlib.resources.abc
 import inspect
 
+from agglovar.align.score import ScoreModel, get_score_model
 import frozendict
 import numpy as np
 import polars as pl
@@ -33,7 +34,6 @@ from typing import Any, Optional
 
 from ...io import ResourceReader
 
-from ..score import ScoreModel, get_score_model
 from ..features import ALIGN_FEATURE_SCORE_PROP_CONF, FeatureGenerator
 from ...util import as_bool
 

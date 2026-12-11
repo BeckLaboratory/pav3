@@ -1,7 +1,7 @@
 """PAV pairwise aligner.
 
 :class:`PAVAligner` aligns two sequences with the same affine score model PAV uses to score alignment records and
-variants (:class:`pav3.align.score.AffineScoreModel`), so alignments it produces score consistently with the rest of
+variants (:class:`agglovar.align.score.AffineScoreModel`), so alignments it produces score consistently with the rest of
 PAV. Any number of affine gap pieces is supported.
 
 Alignments are returned as :class:`AlignResult` objects, which mirror the fields of an alignment table record
@@ -20,10 +20,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Optional
 
-import numpy as np
-
-from ..align import op
-from ..align.score import (
+from agglovar.align import op
+from agglovar.align.score import (
     AFFINE_SCORE_GAP,
     AFFINE_SCORE_MATCH,
     AFFINE_SCORE_MISMATCH,
@@ -31,6 +29,8 @@ from ..align.score import (
     ScoreModel,
     get_score_model,
 )
+import numpy as np
+
 from . import _kernel
 
 DEFAULT_MAX_CELLS: int = 200_000_000
@@ -191,8 +191,8 @@ class PAVAligner:
     """Pairwise aligner using a PAV affine score model.
 
     Alignment uses dynamic programming with Gotoh's affine-gap recurrences generalized to any number of affine gap
-    pieces. Each gap is scored by its best piece, exactly as :meth:`pav3.align.score.AffineScoreModel.gap` scores it,
-    so the score of an alignment equals the score model's score of its operations. Bases are compared after
+    pieces. Each gap is scored by its best piece, exactly as :meth:`agglovar.align.score.AffineScoreModel.gap` scores
+    it, so the score of an alignment equals the score model's score of its operations. Bases are compared after
     converting to upper case, and any two identical characters match (including "N").
 
     Ties between alignments with the same score are broken in favor of match and mismatch operations at the end of
@@ -233,9 +233,6 @@ class PAVAligner:
 
         if not isinstance(score_model, AffineScoreModel):
             raise TypeError(f'PAVAligner requires an affine score model: {score_model!r}')
-
-        if len(score_model.score_affine_gap) == 0:
-            raise ValueError('Score model has no gap penalties')
 
         self.score_model = score_model
         self.mode = AlignMode(mode)

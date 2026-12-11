@@ -22,9 +22,9 @@ import sys
 import textwrap
 from typing import Any, Optional, TextIO
 
-from . import const
+from agglovar.align.score import DEFAULT_ALIGN_SCORE_MODEL
 
-from .align.score import DEFAULT_ALIGN_SCORE_MODEL
+from . import const
 from .util import as_bool
 
 DEFAULT_ALIGNER: str = 'minimap2'
@@ -444,7 +444,7 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
     ),
     _ConfigParamElement(
         'align_score_model', 'str', DEFAULT_ALIGN_SCORE_MODEL,
-        description='Default alignment score model as a string argument to pav.align.score.get_score_model(). '
+        description='Default alignment score model as a string argument to agglovar.align.score.get_score_model(). '
                     'These parameters are also used for scoring large variants.',
         advanced=True
     ),
@@ -509,7 +509,8 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
     _ConfigParamElement(
         'align_merge_zdrop_model', 'str', const.DEFAULT_ALIGN_MERGE_ZDROP_MODEL,
         description='Score model for the Z-drop test when merging alignment records (see "align_merge_zdrop"), as a '
-                    'string argument to pav.align.score.get_score_model(). The default is minimap2 "asm20" scoring.',
+                    'string argument to agglovar.align.score.get_score_model(). The default is minimap2 "asm20" '
+                    'scoring.',
         advanced=True
     ),
     _ConfigParamElement(

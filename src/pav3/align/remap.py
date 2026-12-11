@@ -54,6 +54,8 @@ __all__ = [
 from pathlib import Path
 from typing import Iterable, Optional
 
+from agglovar.align import op
+from agglovar.align.score import ScoreModel, get_score_model
 import numpy as np
 import polars as pl
 import pysam
@@ -61,10 +63,8 @@ import pysam
 from .. import const, schema
 from ..seq import rev_compl
 from ..aligner.seed import AlignSeed, MinimizerOcc
-from . import op
 from .lcmodel import LCAlignModel
 from .records import check_record
-from .score import ScoreModel, get_score_model
 from .tables import add_records, finalize_records, next_align_index, qry_order_expr
 from .trim import trim_alignments_qry
 

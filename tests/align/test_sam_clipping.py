@@ -8,12 +8,12 @@ shifted coordinates.
 
 from pathlib import Path
 
+from agglovar.align import op
 import numpy as np
 import polars as pl
 import pysam
 import pytest
 
-from pav3.align import op
 from pav3.align.tables import sam_to_align_table
 
 BLOCK_POS = 37

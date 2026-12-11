@@ -15,6 +15,7 @@ from functools import lru_cache
 import itertools
 from operator import itemgetter
 
+from agglovar.align import op
 from agglovar.meta.decorators import immutable
 import polars as pl
 import polars.selectors as cs
@@ -28,8 +29,6 @@ from typing import (
 from .. import schema
 
 from ..region import Region
-
-from . import op
 
 from .features import FeatureGenerator
 

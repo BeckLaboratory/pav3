@@ -2,14 +2,14 @@
 
 from pathlib import Path
 
+from agglovar.align import op
+from agglovar.align.score import get_score_model
 import mappy
 import numpy as np
 import polars as pl
 import pysam
 import pytest
 
-from pav3.align import op
-from pav3.align.score import get_score_model
 from pav3.aligner import _seed_kernel as kernel
 from pav3.aligner.mmi import build_mmi, check_mmi, read_mmi_minimizers
 from pav3.aligner.seed import (

@@ -6,13 +6,14 @@ The reference has a unique chromosome ("chr2") that unaligned segments and inser
 
 from pathlib import Path
 
+from agglovar.align import op
 import numpy as np
 import polars as pl
 import pysam
 import pytest
 
 from pav3 import const
-from pav3.align import op, remap
+from pav3.align import remap
 from pav3.align.features import FeatureGenerator
 from pav3.align.records import check_matched_bases, check_record
 from pav3.align.tables import sam_to_align_table

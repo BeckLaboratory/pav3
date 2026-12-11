@@ -7,12 +7,11 @@ __all__ = [
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+from agglovar.align.score import ScoreModel
 import frozendict
 import numpy as np
 import polars as pl
 import scipy.special
-
-from ..score import ScoreModel
 
 from ._lcmodel import LCAlignModel
 

@@ -6,18 +6,18 @@ operations outside the gaps), builds the untrimmed and query-trimmed alignment t
 
 from pathlib import Path
 
+from agglovar.align import op
+from agglovar.align.score import get_score_model
 import numpy as np
 import polars as pl
 import pysam
 import pytest
 
-from pav3.align import op
 from pav3 import const
 from pav3.align.merge import (
     FILLED_LOCI_SCHEMA, find_merge_pairs, get_filled_loci, merge_alignments, merge_remapped, zdrop_score
 )
 from pav3.align.records import check_matched_bases, check_record
-from pav3.align.score import get_score_model
 from pav3.align.tables import add_records, sam_to_align_table
 from pav3.align.trim import trim_alignments_qry
 from pav3.seq import rev_compl

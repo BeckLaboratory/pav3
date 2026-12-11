@@ -38,13 +38,12 @@ __all__ = [
 
 from typing import Any, Optional
 
+from agglovar.align import op
+from agglovar.align.score import ScoreModel, get_score_model
 import numpy as np
 import polars as pl
 
-from . import op
-
 from .features import FeatureGenerator
-from .score import ScoreModel, get_score_model
 from .tables import qry_order_expr, check_table
 
 # Indices for tuples returned by trace_op_to_zero()

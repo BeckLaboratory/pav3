@@ -76,6 +76,7 @@ autoapi_member_order = 'groupwise'
 # Each entry maps a package to its published objects.inv, which lets type annotations such as
 # pl.DataFrame resolve to the upstream documentation instead of rendering as plain text.
 intersphinx_mapping = {
+    'agglovar': ('https://agglovar.readthedocs.io/en/latest', None),
     'python': ('https://docs.python.org/3', None),
     'polars': ('https://docs.pola.rs/api/python/stable', None),
     'numpy': ('https://numpy.org/doc/stable', None),

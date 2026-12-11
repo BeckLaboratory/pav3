@@ -14,10 +14,9 @@ __all__ = [
     'exact_ref_kmer',
 ]
 
+from agglovar.align import op
 import numpy as np
 from numba import njit
-
-from ..align import op
 
 U64_MAX = np.uint64(0xffffffffffffffff)
 """Maximum unsigned 64-bit integer (empty minimizer slot)."""

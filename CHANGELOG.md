@@ -210,6 +210,9 @@ https://common-changelog.org/
   duplicated loci (`,TD` after the strand in `dup`).
 
 ### Removed
+- **Breaking:** Modules `pav3.align.op` and `pav3.align.score` moved to agglovar. Import `agglovar.align.op` and
+  `agglovar.align.score` instead. Score defaults and score model strings parse to the same models; see the agglovar
+  changelog for API differences.
 - **Breaking:** Reference trace smoothing for complex variants (parameter `lg_smooth_segments`). Complex variant
   subtypes (`varsubtype`) are the full reference trace (`trace_ref` without lengths). Smoothing removed features
   shorter than 5% of the variant length from the subtype, so large calls lost large features (in three test samples,

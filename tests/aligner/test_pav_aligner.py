@@ -1,20 +1,20 @@
 """Tests for the PAV pairwise aligner (pav3.aligner).
 
 Optimal scores are checked against a brute-force dynamic programming implementation that scores each gap directly with
-:meth:`pav3.align.score.AffineScoreModel.gap` (enumerating gap lengths), which is independent of the per-piece Gotoh
+:meth:`agglovar.align.score.AffineScoreModel.gap` (enumerating gap lengths), which is independent of the per-piece Gotoh
 recurrences used by the aligner.
 """
 
 from pathlib import Path
 
+from agglovar.align import op
+from agglovar.align.score import AffineScoreModel, get_score_model
 import numpy as np
 import polars as pl
 import pysam
 import pytest
 
-from pav3.align import op
 from pav3.align.records import check_matched_bases, check_record
-from pav3.align.score import AffineScoreModel, get_score_model
 from pav3.aligner import AlignMode, AlignSizeError, PAVAligner
 from pav3.seq import rev_compl
 

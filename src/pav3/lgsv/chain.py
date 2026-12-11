@@ -14,10 +14,11 @@ __all__ = [
 ]
 
 from collections.abc import Iterable
-import polars as pl
 from typing import Any, Optional
 
-from ..align.score import ScoreModel
+from agglovar.align.score import ScoreModel
+import polars as pl
+
 from ..const import DEFAULT_LG_GAP_SCALE
 
 from .resources import CallerResources

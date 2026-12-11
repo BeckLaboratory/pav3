@@ -7,12 +7,12 @@ anchors for variants between records of A..E.
 from pathlib import Path
 from types import SimpleNamespace
 
+from agglovar.align.score import get_score_model
 import numpy as np
 import polars as pl
 import pysam
 import pytest
 
-from pav3.align.score import get_score_model
 from pav3.align.tables import sam_to_align_table
 from pav3.align.trim import trim_alignments_qry
 from pav3.const import DEFAULT_LG_GAP_SCALE

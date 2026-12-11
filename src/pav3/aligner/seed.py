@@ -63,13 +63,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
+from agglovar.align import op
+from agglovar.align.score import ScoreModel, get_score_model
 import numpy as np
 import polars as pl
 import pysam
 
 from .. import schema
-from ..align import op
-from ..align.score import ScoreModel, get_score_model
 from . import _seed_kernel as _kernel
 from .mmi import MmiInfo, iter_mmi_buckets, read_mmi_info
 
@@ -804,7 +804,7 @@ class AlignSeed:
             'is_rev': is_rev,
             'is_primary': hit.is_primary,
             'mapq': hit.mapq,
-            'score': self.score_model.score_op_arr(op_arr) if op_arr.shape[0] > 0 else 0.0,
+            'score': self.score_model.score_op_arr(op_arr),
             'identity': hit.mlen / hit.blen if hit.blen > 0 else 0.0,
             'match_bp': hit.mlen,
             'block_bp': hit.blen,

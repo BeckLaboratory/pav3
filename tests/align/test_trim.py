@@ -14,6 +14,8 @@ events and the outcome depends only on the trimming preferences:
 
 from pathlib import Path
 
+from agglovar.align import op
+from agglovar.align.score import get_score_model
 import numpy as np
 import polars as pl
 import pytest
@@ -180,11 +182,6 @@ def test_ref_trim_contained(tmp_path, mapq_large, expected_kept):
 # Cases are written as "head" CIGAR strings, which list operations starting from the overlapping end of each record
 # (i.e. the left record's operations are reversed).
 
-def _op_arr(cigar: str):
-    from pav3.align import op
-    return op.cigar_to_arr(cigar)
-
-
 def _score_arr(op_arr, score_model) -> float:
     return float(sum(score_model.score_op(int(op_code), int(op_len)) for op_code, op_len in op_arr))
 
@@ -197,8 +194,6 @@ def _head_cuts(head_arr, score_model, match_qry: bool) -> list[tuple[int, float]
 
     :returns: List of (bases removed in the trimmed coordinate space, alignment score removed).
     """
-    from pav3.align import op
-
     consumes = {op.EQ, op.X, op.I} if match_qry else {op.EQ, op.X, op.D}
 
     cuts = []
@@ -240,7 +235,6 @@ def _run_trim_record(head_l, head_r, diff_bp: int, score_model, match_qry: bool)
 
     :returns: Tuple of (score lost, over-trimmed bases, left CIGAR after trimming, right CIGAR after trimming).
     """
-    from pav3.align import op
     from pav3.align.trim import _trim_alignment_record
 
     ops_l = head_l[::-1].copy()  # Left record is trimmed at its right end
@@ -303,12 +297,10 @@ _CUT_CASES = {
 @pytest.mark.parametrize('case', list(_CUT_CASES.keys()))
 def test_trim_record_min_score_lost(case):
     """Trimming two overlapping records removes the overlap where the least alignment score is lost."""
-    from pav3.align.score import get_score_model
-
     score_model = get_score_model(None)
 
     cigar_l, cigar_r, diff_bp, expected_lost = _CUT_CASES[case]
-    head_l, head_r = _op_arr(cigar_l), _op_arr(cigar_r)
+    head_l, head_r = op.cigar_to_arr(cigar_l), op.cigar_to_arr(cigar_r)
 
     # Check the expected value against the brute-force search
     assert _min_score_lost(head_l, head_r, diff_bp, score_model, True) == expected_lost
@@ -330,9 +322,6 @@ def test_qry_trim_removes_larger_gap(tmp_path):
     the 30 bp insertion. Exactly where the records abut is a tie-break between equal-score cuts (e.g. the 4 matched
     bases before the left record's insertion may be moved to the right record's trimmed region), so it is not tested.
     """
-    from pav3.align import op
-    from pav3.align.score import get_score_model
-
     score_model = get_score_model(None)
 
     df = _align_table(tmp_path, [
@@ -362,9 +351,6 @@ def test_trim_record_min_score_lost_random(match_qry):
     long "=" run. Cases where no exact cut exists (e.g. the overlap falls inside a gap on both sides) are skipped.
     """
     import random
-
-    from pav3.align import op
-    from pav3.align.score import get_score_model
 
     score_model = get_score_model(None)
     rng = random.Random(1)

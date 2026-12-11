@@ -3,12 +3,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from agglovar.align import op
 import numpy as np
 import polars as pl
 import pysam
 import pytest
 
-from pav3.align import op
 from pav3.align.tables import align_to_seq_ops, seq_to_align_ops
 
 

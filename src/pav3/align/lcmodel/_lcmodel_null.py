@@ -10,10 +10,9 @@ __all__ = [
 from dataclasses import dataclass
 from typing import Optional
 
+from agglovar.align.score import ScoreModel
 import numpy as np
 import polars as pl
-
-from ..score import ScoreModel
 
 from ._lcmodel import LCAlignModel
 

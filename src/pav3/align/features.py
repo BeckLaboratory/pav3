@@ -15,11 +15,9 @@ from functools import wraps
 import inspect
 from typing import Any, Callable, Iterable, Optional
 
+from agglovar.align import op
+from agglovar.align.score import ScoreModel, get_score_model
 import polars as pl
-
-from .score import ScoreModel, get_score_model
-
-from . import op
 
 # Features PAV saves to alignment tables
 ALIGN_TABLE_COLUMNS = (
