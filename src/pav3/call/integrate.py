@@ -362,6 +362,11 @@ def apply_trim_filter(
     bases and lies between query bases "qry_pos" - 1 and "qry_pos", so it is filtered if either flanking base is
     trimmed. This is exact because trimming cuts records only at aligned bases, never in an insertion or deletion.
 
+    An inversion is filtered if the query base at the center of its inverted region is trimmed. Trimming may cut a
+    record inside an inversion, and it keeps each redundantly aligned base in at most one record, so when two redundant
+    records call the same inversion, the call from the record that kept the center base passes and the other is
+    filtered. Filtering on any trimmed base would filter both calls.
+
     :param df: Variant table (with "vartype").
     :param df_trim: Alignment trimming table.
     """
@@ -371,12 +376,20 @@ def apply_trim_filter(
         .with_row_index('_index')
     )
 
+    is_inv = pl.col('vartype') == 'INV'
+    qry_center = pl.col('qry_pos') + (pl.col('qry_end') - pl.col('qry_pos')) // 2
+
     df_filter = (
         df
         .with_columns(
             pl.col('align_source').explode().alias('align_index'),
-            # Deletions: also test the query base before the deletion
-            (pl.col('qry_pos') - (pl.col('vartype') == 'DEL').cast(pl.Int64)).alias('qry_pos'),
+            # Deletions: also test the query base before the deletion. Inversions: test only the center base.
+            (
+                pl.when(is_inv).then(qry_center)
+                .otherwise(pl.col('qry_pos') - (pl.col('vartype') == 'DEL').cast(pl.Int64))
+                .alias('qry_pos')
+            ),
+            pl.when(is_inv).then(qry_center + 1).otherwise(pl.col('qry_end')).alias('qry_end'),
         )
         .join(
             df_trim.select(['align_index', 'qry_pos', 'qry_end', 'filter']),

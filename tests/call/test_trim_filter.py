@@ -20,9 +20,12 @@ def df_trim() -> pl.DataFrame:
     return read_trim_table(_align(0, 100), _align(0, 100), _align(10, 90))
 
 
-def _filter(df_trim: pl.DataFrame, vartype: str, qry_pos: int, qry_end: int) -> list[str]:
+def _filter(df_trim: pl.DataFrame, vartype: str, qry_pos: int, qry_end: int, align_index: int = 0) -> list[str]:
     df = pl.LazyFrame(
-        {'vartype': [vartype], 'qry_pos': [qry_pos], 'qry_end': [qry_end], 'align_source': [[0]], 'filter': [[]]},
+        {
+            'vartype': [vartype], 'qry_pos': [qry_pos], 'qry_end': [qry_end], 'align_source': [[align_index]],
+            'filter': [[]],
+        },
         schema={col: schema.VARIANT[col] for col in ('vartype', 'qry_pos', 'qry_end', 'align_source', 'filter')},
     )
 
@@ -75,3 +78,36 @@ def test_trim_filter_whole_record():
 
     assert _filter(df_trim, 'DEL', 50, 51) == ['TRIMREF']
     assert _filter(df_trim, 'SNV', 50, 51) == ['TRIMREF']
+    assert _filter(df_trim, 'INV', 20, 80) == ['TRIMREF']
+
+
+@pytest.mark.parametrize('qry_pos, qry_end, expected', [
+    (5, 50, []),             # Center 27 kept, though trimming removed query bases 5-9
+    (60, 100, []),           # Center 80 kept, though trimming removed query bases 90-99
+    (80, 100, ['TRIMREF']),  # Center 90 trimmed
+    (0, 10, ['TRIMREF']),    # Whole inversion trimmed
+    (20, 80, []),            # Nothing trimmed
+])
+def test_trim_filter_inv_center(df_trim, qry_pos, qry_end, expected):
+    """An inversion is filtered only if the query base at its center is trimmed."""
+    assert _filter(df_trim, 'INV', qry_pos, qry_end) == expected
+
+
+@pytest.mark.parametrize('cut', range(55, 96))
+def test_trim_filter_inv_redundant(cut):
+    """Of two calls of one inversion from redundant records, exactly one passes wherever trimming cuts the overlap.
+
+    Records 0 and 1 align query bases [0, 100) and [50, 150), so query trimming keeps [0, cut) in record 0 and
+    [cut, 150) in record 1. Both records call an inversion on query bases [55, 95).
+    """
+    def _align2(end_0: int, pos_1: int) -> pl.LazyFrame:
+        return pl.LazyFrame(
+            {'align_index': [0, 1], 'qry_id': ['q1', 'q1'], 'qry_pos': [0, pos_1], 'qry_end': [end_0, 150]},
+            schema={col: schema.ALIGN[col] for col in ('align_index', 'qry_id', 'qry_pos', 'qry_end')},
+        )
+
+    df_trim = read_trim_table(_align2(100, 50), _align2(cut, cut), _align2(cut, cut))
+
+    filters = [_filter(df_trim, 'INV', 55, 95, align_index) for align_index in (0, 1)]
+
+    assert sorted(filters) == [[], ['TRIMQRY']]

@@ -203,8 +203,9 @@ def _integrate_sources(
                 )
             )
 
-        # Filter TRIMREF & TRIMQRY
-        if not (is_lg or is_inv or sourcetype == 'inner'):
+        # Filter TRIMREF & TRIMQRY. Intra-alignment calls, including inversions, are made on untrimmed records. Inner
+        # variants take the filters of the call they link to (`apply_inner_link`).
+        if not (is_lg or sourcetype == 'inner'):
             df = pav3.call.integrate.apply_trim_filter(df, df_trim)
 
             # Materialization barrier between the two row-index helpers. `apply_trim_filter` and

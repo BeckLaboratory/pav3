@@ -221,6 +221,10 @@ https://common-changelog.org/
   merging now handles the noisy alignments smoothing was meant for.
 
 ### Fixed
+- Intra-alignment inversions are called on untrimmed alignment records but were never filtered by alignment trimming
+  (`TRIMQRY`, `TRIMREF`), so redundant records could each give a passing call for the same inversion. An inversion is
+  now filtered if trimming removed the query base at the center of the inverted region, so when two records call the
+  same inversion, one call passes.
 - Complex variant tracks drew inserted sequence at the far end of the previous segment, usually an anchor, instead of
   at the breakpoint. Markers were a median of 27-37 kbp from the variant, and 1.7-3.4 Mbp for complex variants called
   over remapped insertions, whose anchors are the two halves of one alignment record.
