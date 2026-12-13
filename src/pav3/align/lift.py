@@ -421,7 +421,7 @@ class AlignLift:
             pl.col('qry_pos') <= qry_pos,
             pl.col('qry_end') > qry_pos,
         ).iter_rows(named=True):
-            if not align_pass or len(row['filter']) > 0:
+            if align_pass and len(row['filter']) > 0:
                 continue
 
             lift_seg = self._get_lift_seg(row['_index'])
@@ -487,7 +487,7 @@ class AlignLift:
             pl.col('pos') <= pos,
             pl.col('end') > pos,
         ).iter_rows(named=True):
-            if not align_pass or len(row['filter']) > 0:
+            if align_pass and len(row['filter']) > 0:
                 continue
 
             lift_seg = self._get_lift_seg(row['_index'])

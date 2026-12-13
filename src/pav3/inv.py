@@ -10,7 +10,8 @@ __all__ = [
     'test_kde',
     'cluster_table',
     'cluster_table_insdel',
-    'cluster_table_sig'
+    'cluster_table_sig',
+    'merge_sig_regions',
 ]
 
 from typing import Any, Optional, Iterable
@@ -570,13 +571,15 @@ def test_kde(
 
 
 def cluster_table(
-        df_snv: pl.LazyFrame,
-        df_insdel: pl.LazyFrame,
-        df_ref_fai: pl.LazyFrame,
-        df_qry_fai: pl.LazyFrame,
-        pav_params: Optional[PavParams]
+        df_snv: pl.DataFrame | pl.LazyFrame,
+        df_insdel: pl.DataFrame | pl.LazyFrame,
+        df_ref_fai: pl.DataFrame | pl.LazyFrame,
+        pav_params: Optional[PavParams] = None,
 ) -> pl.DataFrame:
     """Create a table of sites with clustered variants following patterns of intra-alignment inversions.
+
+    Signature regions within `inv_sig_merge_flank` bp of each other are merged per alignment record
+    (:func:`merge_sig_regions`), and each merged region is searched on its own alignment record.
 
     The returned table contains the following columns:
 
@@ -584,18 +587,18 @@ def cluster_table(
         * pos (int): Start position.
         * end (int): End position.
         * align_index (int): Alignment index.
-        * flag (list[str]): Variant type (CLUSTER_SNV, CLUSTER_INSDEL, MATCH_INSDEL).
+        * flag (list[str]): Signature types in the merged region (CLUSTER_SNV, CLUSTER_INSDEL, MATCH_INSDEL).
+        * clusters (int): Number of signature regions merged.
 
     Region types (flag field):
 
-        * CLUSTER_SNVs: Clusters of SNVs.
+        * CLUSTER_SNV: Clusters of SNVs.
         * CLUSTER_INSDEL: Clusters of insertions and deletions.
         * MATCH_INSDEL: Insertions and deletions in close proximity with similar size.
 
     :param df_snv: SNV intra-alignment variant table.
     :param df_insdel: Insertion and deletion intra-alignment variant table.
     :param df_ref_fai: Reference sequence lengths.
-    :param df_qry_fai: Query sequence lengths.
     :param pav_params: PAV Parameters.
 
     :returns: Clustered variant table.
@@ -603,14 +606,14 @@ def cluster_table(
     if pav_params is None:
         pav_params = PavParams()
 
-    # Generate all clusters, concat into a single table
-    df = (
+    # Generate all clusters, concat into a single table, and merge
+    return merge_sig_regions(
         pl.concat(
             [
                 (
                     cluster_table_sig(
                         df={'snv': df_snv, 'insdel': df_insdel}[vartype],
-                        df_qry_fai=df_qry_fai,
+                        df_ref_fai=df_ref_fai,
                         cluster_flank=pav_params.inv_sig_cluster_flank,
                         varlen_min=pav_params.inv_sig_cluster_varlen_min,
                         varlen_max=50,
@@ -638,69 +641,58 @@ def cluster_table(
                     .lazy()
                 )
             ]
-        )
-        .sort(['chrom', 'pos', 'end'])
-        .with_row_index('index')
+        ),
+        merge_flank=pav_params.inv_sig_merge_flank,
     )
 
-    df_inter = (
-        agglovar.bed.join.pairwise_join(
-            df.select('chrom', 'pos', 'end'),
-            df.select(
-                pl.col('chrom'),
-                pl.col('pos') - pav_params.inv_sig_merge_flank,
-                pl.col('end') + pav_params.inv_sig_merge_flank,
-            ),
-        )
-        .filter(
-            pl.col('index_a') < pl.col('index_b')
-        )
-        .select('index_a', 'index_b')
-        .sort('index_a', 'index_b')
-        .collect()
-    )
 
-    # Group by join. Dict key is the index, value is the group ID
-    group_map = dict()
+def merge_sig_regions(
+        df: pl.DataFrame | pl.LazyFrame,
+        merge_flank: int = 1000,
+) -> pl.DataFrame:
+    """Merge inversion signature regions within each alignment record.
 
-    for row in df_inter.iter_rows(named=True):
-        if row['index_a'] not in group_map:
-            group_map[row['index_a']] = row['index_a']
+    Regions of the same alignment record are merged if they are no more than `merge_flank` bp apart, including
+    regions linked through other regions (single linkage). Regions of different alignment records are not merged. A
+    region that merges with no other region is kept as it is.
 
-        group_map[row['index_b']] = group_map[row['index_a']]
+    :param df: Signature regions with columns "chrom", "pos", "end", "align_index", and "flag" (list[str]).
+    :param merge_flank: Maximum distance (bp) between merged regions.
 
-    df_schema = df.collect_schema()
+    :returns: Merged regions with columns "chrom", "pos", "end", "align_index", "flag" (unique and sorted), and
+        "clusters" (number of regions merged).
+    """
+    if not isinstance(df, pl.LazyFrame):
+        df = df.lazy()
 
-    df_mg = (
+    # Sorted by start, a region starts a new group if it begins more than merge_flank bp after the end of every earlier
+    # region of the same record.
+    return (
         df
-        .join(
-            pl.DataFrame(
-                {
-                    'index': group_map.keys(),
-                    'group_id': group_map.values()
-                },
-                schema={'index': df_schema['index'], 'group_id': df_schema['index']}
-            ).lazy(),
-            on='index',
-            how='inner'
+        .sort('align_index', 'pos', 'end')
+        .with_columns(
+            (pl.col('pos') - pl.col('end').cum_max().shift(1) > merge_flank)
+            .fill_null(True)
+            .cum_sum()
+            .over('align_index')
+            .alias('_group')
         )
-        .group_by('group_id')
+        .group_by('align_index', '_group')
         .agg(
             pl.col('chrom').first(),
             pl.col('pos').min(),
             pl.col('end').max(),
-            pl.col('align_index').first(),
-            pl.col('flag').flatten(),
+            pl.col('flag').list.explode(keep_nulls=False, empty_as_null=False),
             pl.len().alias('clusters'),
         )
-        .with_columns(
+        .select(
+            'chrom', 'pos', 'end', 'align_index',
             pl.col('flag').list.unique().list.sort(),
+            'clusters',
         )
-        .drop('group_id')
-        .sort(['chrom', 'pos', 'end', 'align_index'])
-    ).collect()
-
-    return df_mg
+        .sort('chrom', 'pos', 'end', 'align_index')
+        .collect()
+    )
 
 
 def cluster_table_insdel(
@@ -841,7 +833,7 @@ def cluster_table_insdel(
 
 def cluster_table_sig(
         df: pl.DataFrame | pl.LazyFrame,
-        df_qry_fai: pl.DataFrame | pl.LazyFrame,
+        df_ref_fai: pl.DataFrame | pl.LazyFrame,
         cluster_flank: int = 100,
         varlen_min: int = 0,
         varlen_max: Optional[int] = 50,
@@ -853,18 +845,22 @@ def cluster_table_sig(
     Identify regions of heavily clustered variants, which often indicate an inversion that did not truncate an alignment
     record (i.e. clusters of SNVs and indels).
 
+    Each variant is extended by `cluster_flank` bases on each side (`pos - cluster_flank` to `end + cluster_flank`). The
+    depth at a reference position is the number of extended variants from one alignment record covering it. A cluster is
+    a run of positions where the depth is at least `min_depth`, and a cluster is kept if it is at least
+    `min_window_size` bp. Clusters are clipped to the reference sequence.
+
     The returned table contains the following columns:
 
         * chrom (str): Chromosome.
         * pos (int): Start position.
         * end (int): End position.
-        * count (int): Number of variants contributing to the cluster.
         * depth_max (int): Maximum depth in the cluster.
+        * align_index (int): Alignment index.
 
     :param df: Variant table.
-    :param df_qry_fai: Query sequence lengths.
-    :param cluster_flank: Flank size for clustering. Added upstream and downstream of each variant midpoint before
-        clustering.
+    :param df_ref_fai: Reference sequence lengths.
+    :param cluster_flank: Extend each variant by this many bases upstream and downstream before clustering.
     :param varlen_min: Minimum variant length. Ignored if "varlen" is not a column in `df`.
     :param varlen_max: Maximum variant length. Ignored if "varlen" is not a column in `df`.
     :param min_depth: Minimum depth for variant clusters.
@@ -875,8 +871,8 @@ def cluster_table_sig(
     if not isinstance(df, pl.LazyFrame):
         df = df.lazy()
 
-    if not isinstance(df_qry_fai, pl.LazyFrame):
-        df_qry_fai = df_qry_fai.lazy()
+    if not isinstance(df_ref_fai, pl.LazyFrame):
+        df_ref_fai = df_ref_fai.lazy()
 
     if 'varlen' in df.collect_schema().names():
         df = df.filter(pl.col('varlen') >= varlen_min)
@@ -884,39 +880,22 @@ def cluster_table_sig(
         if varlen_max is not None:
             df = df.filter(pl.col('varlen') <= varlen_max)
 
+    def _event(loc: pl.Expr, depth: int) -> pl.LazyFrame:
+        return df.select(
+            pl.col('chrom'),
+            loc.alias('loc'),
+            pl.col('align_source').list.first().alias('align_index'),
+            pl.lit(depth).alias('depth'),
+        )
+
+    # Depth change events. At the same location, events sort +1, 0, -1. The 0 event at the end of each extended
+    # variant keeps the end in the run if the -1 event that follows drops the depth below min_depth.
     return (
         pl.concat(
             [
-                (  # Start
-                    df
-                    .select(
-                        pl.col('chrom'),
-                        (pl.col('pos') - cluster_flank).alias('loc'),
-                        pl.col('align_source').list.first().alias('align_index'),
-                        pl.col('qry_id'),
-                        pl.lit(1).alias('depth')
-                    )
-                ),
-                (  # End
-                    df
-                    .select(
-                        pl.col('chrom'),
-                        (pl.col('pos') - cluster_flank).alias('loc'),
-                        pl.col('align_source').list.first().alias('align_index'),
-                        pl.col('qry_id'),
-                        pl.lit(1).alias('depth')
-                    )
-                ),
-                (  # Adjust depth after end position
-                    df
-                    .select(
-                        pl.col('chrom'),
-                        (pl.col('end') + cluster_flank).alias('loc'),
-                        pl.col('align_source').list.first().alias('align_index'),
-                        pl.col('qry_id'),
-                        pl.lit(-1).alias('depth')
-                    )
-                )
+                _event(pl.col('pos') - cluster_flank, 1),  # Start
+                _event(pl.col('end') + cluster_flank, 0),  # End
+                _event(pl.col('end') + cluster_flank, -1),  # Adjust depth after end position
             ]
         )
         .sort(['align_index', 'loc', 'depth'], descending=[False, False, True])
@@ -926,22 +905,22 @@ def cluster_table_sig(
         .with_columns(
             (pl.col('depth') >= min_depth).rle_id().over('align_index').alias('rle_id'),
         )
+        .filter(pl.col('depth') >= min_depth)
         .group_by(['align_index', 'rle_id'])
         .agg(
             pl.col('chrom').first(),
             pl.col('loc').min().alias('pos'),
             pl.col('loc').max().alias('end'),
-            pl.col('qry_id').first(),
             pl.col('depth').max().alias('depth_max'),
         )
         .join(
-            df_qry_fai.select(pl.col('qry_id'), pl.col('len').alias('_qry_len')),
-            on='qry_id',
+            df_ref_fai.select(pl.col('chrom'), pl.col('len').alias('_ref_len')),
+            on='chrom',
             how='left'
         )
         .with_columns(
-            pl.col('pos').clip(0, pl.col('_qry_len')).alias('pos'),
-            pl.col('end').clip(0, pl.col('_qry_len')).alias('end'),
+            pl.col('pos').clip(0, pl.col('_ref_len')).alias('pos'),
+            pl.col('end').clip(0, pl.col('_ref_len')).alias('end'),
         )
         .filter(
             (pl.col('end') - pl.col('pos')) >= min_window_size
@@ -1114,7 +1093,7 @@ def inv_table_to_regions(
         Region(
             region_qry.chrom,
             coord_inner[0],
-            coord_outer[1],
+            coord_inner[1],
             region_qry.is_rev,
             region_qry.pos_align_index,
             region_qry.end_align_index,

@@ -549,20 +549,21 @@ def variant_flag_inv(
         df_snv: pl.DataFrame | pl.LazyFrame,
         df_insdel: pl.DataFrame | pl.LazyFrame,
         df_ref_fai: pl.DataFrame | pl.LazyFrame,
-        df_qry_fai: pl.DataFrame | pl.LazyFrame,
         pav_params: Optional[PavParams] = None,
 ) -> pl.DataFrame:
     """Flag regions with potential intra-alignment inversions.
 
     When alignments are pushed through an inversions without splitting into multiple records (i.e. FWD->REV->FWD
     alignment pattern), they leave traces of matching INS & DEL variants and clusters of SNV and indels. This function
-    identifies inversion-candidate regions based on these signatures.
+    identifies inversion-candidate regions based on these signatures (see :func:`pav3.inv.cluster_table`).
 
-    :param df_align: Alignment table.
+    Regions with only SNV clusters are not returned. A region needs an indel cluster or a matching INS & DEL pair.
+    Dense SNV clusters without indels are common in divergent sequence (e.g. satellite arrays) and rarely contain an
+    inversion.
+
     :param df_snv: SNV table.
     :param df_insdel: INS/DEL table.
     :param df_ref_fai: Reference sequence lengths.
-    :param df_qry_fai: Query sequence lengths.
     :param pav_params: PAV parameters.
 
     :returns: A table of inversion candidate loci.
@@ -578,12 +579,6 @@ def variant_flag_inv(
     if isinstance(df_insdel, pl.DataFrame):
         df_insdel = df_insdel.lazy()
 
-    if isinstance(df_ref_fai, pl.DataFrame):
-        df_ref_fai = df_ref_fai.lazy()
-
-    if isinstance(df_qry_fai, pl.DataFrame):
-        df_qry_fai = df_qry_fai.lazy()
-
     df_snv = schema.cast(df_snv, schema.VARIANT)
     df_insdel = schema.cast(df_insdel, schema.VARIANT)
 
@@ -592,7 +587,6 @@ def variant_flag_inv(
             df_snv=df_snv,
             df_insdel=df_insdel,
             df_ref_fai=df_ref_fai,
-            df_qry_fai=df_qry_fai,
             pav_params=pav_params,
         )
         .filter(pl.col('flag') != ['CLUSTER_SNV'])  # Ignore SNV-only clusters

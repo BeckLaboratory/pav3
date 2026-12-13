@@ -219,6 +219,9 @@ https://common-changelog.org/
 - Unused configuration parameters `inv_max_overlap`, `inv_repeat_match_prop`, and `inv_min_kmer_run`, and constants
   `INV_MIN_INV_KMER_RUN` and `INV_REPEAT_MATCH_PROP`. Nothing read them, and configurations that set them are still
   accepted.
+- **Breaking:** Parameter `df_qry_fai` of `pav3.inv.cluster_table()` and `pav3.call.intra.variant_flag_inv()`.
+  `pav3.inv.cluster_table_sig()` takes `df_ref_fai` instead. Signature windows are clipped to the reference, so query
+  lengths are not needed, and rule `call_intra_inv_flag` no longer reads the query index.
 - **Breaking:** Reference trace smoothing for complex variants (parameter `lg_smooth_segments`). Complex variant
   subtypes (`varsubtype`) are the full reference trace (`trace_ref` without lengths). Smoothing removed features
   shorter than 5% of the variant length from the subtype, so large calls lost large features (in three test samples,
@@ -232,6 +235,22 @@ https://common-changelog.org/
   now filtered if trimming removed the query base at the center of the inverted region, so when two records call the
   same inversion, one call passes.
 - `LiftRange.op_char` in `pav3.align.lift` read a nonexistent attribute (`qp_code`) instead of `op_code`.
+- Intra-alignment inversion signature windows (`pav3.inv.cluster_table_sig`) covered almost whole alignment records,
+  so almost no intra-alignment inversions were called (none in three test samples). Each variant raised the depth for
+  the rest of its record, windows below the minimum depth were kept, and windows were clipped to the query length
+  instead of the reference length. A window is now a run of at least `inv_sig_cluster_win_min` bp where every
+  position is covered by at least `inv_sig_cluster_snv_min` SNVs or `inv_sig_cluster_indel_min` indels, each
+  extended by `inv_sig_cluster_flank` bp on each side. In three test samples (six haplotypes), flagged windows went
+  from 5,955 covering 15.6 Gbp to 131 covering 0.23 Mbp; intra-alignment inversion calls are unchanged (none).
+- Intra-alignment inversion signature regions that merged with no other region were dropped, including single
+  matched insertion and deletion pairs. Regions are now merged only within one alignment record
+  (`pav3.inv.merge_sig_regions`), since each region is searched on one record.
+- The inner region of an inversion found by k-mers with inverted repeats ended at the end of the outer region, so it
+  included one inverted repeat. This affects intra-alignment inversions and large inversions called by k-mers: in
+  three test samples, at least 11 of 236 large inversion calls get a smaller inner region (e.g. 122 kbp to 34 kbp at
+  chr17:19.0 Mbp on hs1), which changes their position, end, and length.
+- `AlignLift.to_ref()` and `to_qry()` with `align_pass=False` skipped every alignment record instead of including
+  filtered records. Nothing called them with `align_pass=False`.
 - Complex variant tracks drew inserted sequence at the far end of the previous segment, usually an anchor, instead of
   at the breakpoint. Markers were a median of 27-37 kbp from the variant, and 1.7-3.4 Mbp for complex variants called
   over remapped insertions, whose anchors are the two halves of one alignment record.

@@ -852,7 +852,6 @@ rule call_intra_inv_flag:
         pq_snv='temp/{asm_name}/call_hap/intra_snv_{hap}.parquet',
         pq_insdel='temp/{asm_name}/call_hap/intra_insdel_{hap}.parquet',
         ref_fofn='data/ref/ref.fofn',
-        qry_fofn='data/query/{asm_name}/query_{hap}.fofn',
     output:
         pq_flag=temp('temp/{asm_name}/call_hap/intra_inv_flagged_sites_{hap}.parquet'),
     run:
@@ -861,11 +860,6 @@ rule call_intra_inv_flag:
 
             df_ref_fai = agglovar.fa.read_fai(
                 pav3.pipeline.expand_fofn(input.ref_fofn)[1]
-            ).lazy()
-
-            df_qry_fai = agglovar.fa.read_fai(
-                pav3.pipeline.expand_fofn(input.qry_fofn)[1],
-                name='qry_id'
             ).lazy()
 
             # Read
@@ -878,7 +872,6 @@ rule call_intra_inv_flag:
                     df_snv=df_snv,
                     df_insdel=df_insdel,
                     df_ref_fai=df_ref_fai,
-                    df_qry_fai=df_qry_fai,
                     pav_params=pav_params,
                 )
                 .write_parquet(output.pq_flag)

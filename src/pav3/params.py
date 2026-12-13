@@ -619,7 +619,7 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
     # Inversion site flagging from variant call clusters
     _ConfigParamElement(
         'inv_sig_cluster_flank', 'int', 100,
-        description='Cluster SNV & indel variants within this many bases upstream or downstream of variant midpoints.'
+        description='Extend each SNV and indel by this many bases upstream and downstream before clustering.'
     ),
     _ConfigParamElement(
         'inv_sig_cluster_win_min', 'int', 500,
@@ -667,8 +667,9 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
     ),
     _ConfigParamElement(
         'inv_min_expand', 'int', const.INV_MIN_EXPAND_COUNT,
-        description='The default number of region expansions to try (including the initial expansion) and '
-                    'finding only fwd k-mer states after smoothing before giving up on the region.',
+        description='Number of times to expand the region and search again when a search does not find an '
+                    'inversion. The first search covers the flagged region expanded by "inv_init_expand", then up to '
+                    'this many larger regions are searched.',
         advanced=True
     ),
     _ConfigParamElement(
