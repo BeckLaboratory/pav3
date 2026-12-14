@@ -25,6 +25,14 @@ https://common-changelog.org/
 ## Unreleased
 
 ### Changed
+- An off-target feature over 50 bp makes a large variant complex (CPX) whether or not the inserted sequence aligns
+  elsewhere in the reference. A complex variant pays a template switch for each aligned segment, which an insertion
+  or deletion does not, so an INS or DEL with aligned inserted sequence stayed INS or DEL to a larger feature: 125 bp
+  for a deletion at an insertion aligned elsewhere, a deletion with an aligned inserted piece, or unaligned sequence
+  next to an aligned piece, and 199 bp for a second aligned piece. When a complex variant is compared with an
+  insertion or deletion, the insertion or deletion now carries those template switches (`var_score_cmp_csv`), so each
+  becomes CPX at 51 bp, as with unaligned sequence. Variant scores (`var_score`), the anchor test, and the choice
+  among INS, DEL, and INV are unchanged. More remapped insertions are replaced by a complex variant.
 - **Breaking:** The inversion, duplication, and complex variant track (`sv_invdupcpx`) is split into an inversion and
   duplication track (`sv_invdup`) and a complex variant track (`sv_cpx`), so a duplication derived from a complex
   variant and the complex variant's segment are not two records in one track. The inversion and duplication track

@@ -402,7 +402,9 @@ def try_variant(
     """Try calling a variant of a specific type.
 
     Call a varian of type `var_type` (a subclass of `Variant`). Check the variant against `best_variant` and return the
-    variant of these two (new variant and best variant) with the highest score.
+    variant of these two (new variant and best variant) with the highest score. When one of them is a complex variant
+    and the other is not, each is compared by its score plus `Variant.var_score_cmp_csv`, so whether inserted sequence
+    aligns elsewhere does not change the choice. Neither variant's score is changed. Ties keep `best_variant`.
 
     :param var_type: Variant call type to try (A subclass of `Variant`).
     :param interval: Alignment interval.
@@ -420,7 +422,25 @@ def try_variant(
     # Try variant call
     variant = var_type(interval, caller_resources, var_region_kde)
 
-    if variant.is_null or variant.var_score <= best_variant.var_score:
+    if variant.is_null or _cmp_score(variant, best_variant) <= _cmp_score(best_variant, variant):
         return best_variant
 
     return variant
+
+
+def _cmp_score(
+        variant: Variant,
+        other: Variant,
+) -> float:
+    """Get the score of a variant for comparing it with another variant for the same interval.
+
+    :param variant: Variant to score.
+    :param other: Variant it is compared with.
+
+    :returns: `variant.var_score`, plus `variant.var_score_cmp_csv` if one of the two variants is a complex variant and
+        the other is not.
+    """
+    if (variant.vartype == 'CPX') != (other.vartype == 'CPX'):
+        return variant.var_score + variant.var_score_cmp_csv
+
+    return variant.var_score

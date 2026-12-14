@@ -68,6 +68,12 @@ class Variant(ABC):
         large substitutions resolving to complex variants when the optimal path through an alignment is chosen.
     :ivar var_score_primary: Variant score with the off-target penalty removed, or None where there is no
         off-target variant. Replaces "var_score" in emitted records without altering the score the caller used.
+    :ivar var_score_cmp_csv: Added to "var_score" only when a complex variant (CSV) and a variant that is not complex
+        are compared for one interval (:func:`pav3.lgsv.call.try_variant`). A complex variant pays a template switch
+        for each aligned segment, but an insertion or deletion scores its inserted sequence as gaps, aligned or not.
+        Insertions and deletions carry those template switches here, so whether inserted sequence aligns elsewhere
+        does not change the choice between a complex variant and an insertion or deletion. Not part of "var_score"
+        (anchor test, optimal path, emitted score). 0.0 for other variant types.
     :ivar off_target_del: Deletion at the site of an insertion, or None. Emitted as its own record.
     :ivar off_target_ins: Insertion at the site of a deletion, or None. Emitted as its own record.
     :ivar templ_res: Template resolution flag. Set to True if a variant is aligned across segments and False if variant
@@ -99,6 +105,7 @@ class Variant(ABC):
     call_source: str
     var_score: float
     var_score_primary: Optional[float]
+    var_score_cmp_csv: float
     off_target_del: Optional['Variant']
     off_target_ins: Optional['Variant']
     templ_res: bool
@@ -204,6 +211,7 @@ class Variant(ABC):
         self.call_source = interval.call_source if interval is not None else const.CALL_SOURCE_INTER
 
         self.var_score = float('-inf')
+        self.var_score_cmp_csv = 0.0
         self.templ_res = False
 
         self.df_ref_trace = None
@@ -679,6 +687,9 @@ class InsertionVariant(Variant):
             + self._off_target_penalty
         )
 
+        # Template switches a complex variant pays for the aligned segments (see "var_score_cmp_csv")
+        self.var_score_cmp_csv = score_model.template_switch(len(interval.seg_len_aligned))
+
         # Set breakpoints on reference-trimmed coordinates.
         self.region_ref = interval.region_ref_qryref
 
@@ -808,6 +819,9 @@ class DeletionVariant(Variant):
 
             + self._off_target_penalty
         )
+
+        # Template switches a complex variant pays for the aligned inserted segments (see "var_score_cmp_csv")
+        self.var_score_cmp_csv = score_model.template_switch(len(interval.seg_len_aligned))
 
         self.resolved_templ = True
         self._found_variant = True
