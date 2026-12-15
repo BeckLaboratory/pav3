@@ -174,23 +174,26 @@ rule align_tables:
                     max_overlap=pav_params.align_trim_max_depth_prop
                 )
 
-            # Untrimmed alignments before merging. Alignment indexes of merged records are numbered after the
-            # highest index in this table.
+            # Untrimmed alignments before alignment finishing. Alignment indexes of merged and extended records are
+            # numbered after the highest index in this table.
             df_none.write_parquet(output.pq_premerge)
 
-            # Merge fragmented alignment records (trim-none is the merged table). Both passes use the same parameters.
-            merge_kwargs = dict(
+            # Alignment finishing (trim-none is the finished table). First pass: merge fragmented alignment records.
+            # Second pass: map unaligned sequence, extend records into the unaligned sequence that remains, and merge
+            # mapped and extended records. Merging and extension use the same parameters.
+            finish_kwargs = dict(
                 ref_fa_filename=ref_fa_filename,
                 qry_fa_filename=qry_fa_filename,
                 df_qry_fai=df_qry_fai,
                 score_model=score_model,
                 lc_model=lc_model,
-                max_gap=pav_params.align_merge_max_gap,
                 flank=pav_params.align_merge_flank,
                 zdrop=pav_params.align_merge_zdrop,
                 zdrop_score_model=pav_params.align_merge_zdrop_model,
                 n_threads=threads,
             )
+
+            merge_kwargs = dict(finish_kwargs, max_gap=pav_params.align_merge_max_gap)
 
             if pav_params.align_merge:
                 df_none, df_merge = pav3.align.merge.merge_alignments(
@@ -203,6 +206,12 @@ rule align_tables:
                     **merge_kwargs,
                 )
 
+                print(
+                    f'Alignment finishing (pass 1), records merged ({wildcards.asm_name}-{wildcards.hap}): '
+                    f'{(df_merge["status"] == "MERGED").sum():,d} of {df_merge.height:,d} junctions',
+                    flush=True
+                )
+
                 check_bases(
                     df_none, 'in merged alignment records',
                     pl.col('align_index').is_in(df_merge['align_index'].drop_nulls().implode())
@@ -210,43 +219,64 @@ rule align_tables:
             else:
                 df_merge = pl.DataFrame([], schema=pav3.align.merge.MERGE_TABLE_SCHEMA)
 
-            # Map unaligned query sequence between alignment records (after merging). New records are added to
+            # Second finishing pass: map unaligned query sequence between alignment records, extend records into the
+            # unaligned sequence that remains, and repeat both on sequence the extensions changed. New records are added to
             # trim-none and query-trimmed with it.
-            if pav_params.align_remap:
+            if pav_params.align_remap or pav_params.align_extend:
                 align_seed = pav3.align.remap.get_remap_seed(
                     input.ref_mmi, input.ref_mmi_occ,
                     score_model=score_model,
                     n_threads=threads,
-                )
+                ) if pav_params.align_remap else None
 
-                df_none, df_remap_seg = pav3.align.remap.map_unaligned(
+                qry_bp = (df_none['qry_end'] - df_none['qry_pos']).sum()
+
+                df_none, df_merge, df_remap_seg = pav3.align.merge.map_and_extend(
                     df_none=df_none,
-                    qry_fa_filename=qry_fa_filename,
-                    df_qry_fai=df_qry_fai,
+                    df_merge=df_merge,
                     align_seed=align_seed,
-                    score_model=score_model,
-                    lc_model=lc_model,
-                    min_mapq=pav_params.min_mapq,
+                    extend=pav_params.align_extend,
                     min_len=pav_params.remap_min_len,
+                    min_mapq=pav_params.min_mapq,
                     max_len=pav_params.remap_max_len,
                     max_rep_prop=pav_params.remap_max_rep_prop,
+                    **finish_kwargs,
                 )
 
                 del align_seed  # Release the minimap2 index
 
+                for (round_n,), df_round in df_remap_seg.group_by('round', maintain_order=True):
+                    print(
+                        f'Alignment finishing (pass 2), unaligned query sequence mapped '
+                        f'({wildcards.asm_name}-{wildcards.hap}, round {round_n}): '
+                        + pav3.align.remap.status_summary(df_round),
+                        flush=True
+                    )
+
+                df_ext = df_merge.filter(pav3.align.merge.is_extension_expr())
+
                 print(
-                    f'Unaligned query sequence mapped ({wildcards.asm_name}-{wildcards.hap}): '
-                    + pav3.align.remap.status_summary(df_remap_seg),
+                    f'Alignment finishing (pass 2), records extended ({wildcards.asm_name}-{wildcards.hap}): '
+                    f'{(df_ext["status"] == "EXTENDED").sum():,d} of {df_ext.height:,d} record ends',
+                    flush=True
+                )
+
+                print(
+                    f'Alignment finishing (pass 2), aligned query bases added by mapping and extension '
+                    f'({wildcards.asm_name}-{wildcards.hap}): '
+                    f'{(df_none["qry_end"] - df_none["qry_pos"]).sum() - qry_bp:,d}',
                     flush=True
                 )
 
                 check_bases(
-                    df_none, 'in mapped unaligned sequence',
-                    pl.col('alignment_source') == pav3.const.ALIGNMENT_SOURCE_UNALIGNED
+                    df_none, 'in mapped and extended records',
+                    pl.col('alignment_source').is_in([
+                        pav3.const.ALIGNMENT_SOURCE_UNALIGNED, pav3.const.ALIGNMENT_SOURCE_EXTEND
+                    ])
                 )
 
-                # Second merge pass: merge mapped records into colinear neighboring records. A gap the first pass
-                # could not fill that maps back between its records is filled on either side of the mapped record.
+                # Merge mapped and extended records into colinear neighboring records. A gap the first pass could not
+                # fill is filled on either side of a mapped record or between extended records.
                 if pav_params.align_merge:
                     df_none, df_merge = pav3.align.merge.merge_remapped(
                         df_none=df_none,
@@ -254,16 +284,19 @@ rule align_tables:
                         **merge_kwargs,
                     )
 
-                    df_merge_2 = df_merge.filter(pl.col('merge_pass') == 2)
+                    df_merge_2 = df_merge.filter(
+                        pl.col('merge_pass') == 2, ~pav3.align.merge.is_extension_expr()
+                    )
 
                     print(
-                        f'Mapped records merged ({wildcards.asm_name}-{wildcards.hap}): '
+                        f'Alignment finishing (pass 2), extended and mapped records merged '
+                        f'({wildcards.asm_name}-{wildcards.hap}): '
                         f'{(df_merge_2["status"] == "MERGED").sum():,d} of {df_merge_2.height:,d} junctions',
                         flush=True
                     )
 
                     check_bases(
-                        df_none, 'in merged mapped records',
+                        df_none, 'in merged extended and mapped records',
                         pl.col('align_index').is_in(df_merge_2['align_index'].drop_nulls().implode())
                     )
 

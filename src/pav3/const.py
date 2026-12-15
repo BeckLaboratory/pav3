@@ -25,6 +25,7 @@ __all__ = [
     'DEFAULT_ALIGN_MERGE_FLANK',
     'DEFAULT_ALIGN_MERGE_ZDROP',
     'DEFAULT_ALIGN_MERGE_ZDROP_MODEL',
+    'DEFAULT_ALIGN_EXTEND',
     'DEFAULT_REF_MMI_K',
     'DEFAULT_REF_MMI_W',
     'DEFAULT_ALIGN_REMAP',
@@ -43,6 +44,7 @@ __all__ = [
     'ALIGNMENT_SOURCE_MERGE',
     'ALIGNMENT_SOURCE_UNALIGNED',
     'ALIGNMENT_SOURCE_INS',
+    'ALIGNMENT_SOURCE_EXTEND',
     'CALL_SOURCE_INTRA',
     'CALL_SOURCE_INTER',
     'VAR_INDEX_SOURCE_SHIFT',
@@ -172,23 +174,27 @@ DEFAULT_MIN_MAPQ = 20
 """Default minimum MAPQ for alignment records. Records below this threshold are tagged with the MAPQ filter."""
 
 DEFAULT_ALIGN_MERGE: bool = True
-"""Merge colinear alignment records fragmented by the aligner (see pav3.align.merge)."""
+"""Merge colinear alignment records fragmented by the aligner (alignment finishing, see pav3.align.merge)."""
 
 DEFAULT_ALIGN_MERGE_MAX_GAP: int = 25_000
 """Maximum reference or query gap between two alignment records to merge them. Negative reference gaps (overlaps) of
 up to this size are also allowed."""
 
 DEFAULT_ALIGN_MERGE_FLANK: int = 50
-"""Number of aligned bases each alignment record is cut back from a junction before filling the gap."""
+"""Number of aligned bases each alignment record is cut back from a junction (or from unaligned sequence it is extended
+into) before alignment finishing aligns it again with the gap."""
 
 DEFAULT_ALIGN_MERGE_ZDROP: float = 200.0
-"""Reject a gap fill if its score drops by more than this value beyond the drop explained by gap lengths (minimap2
-Z-drop test, minimap2 "asm20" default)."""
+"""Reject a finishing fill, or truncate a finishing extension, where its score drops by more than this value beyond the
+drop explained by gap lengths (minimap2 Z-drop test, minimap2 "asm20" default)."""
 
 DEFAULT_ALIGN_MERGE_ZDROP_MODEL: str = 'affine::match=1,mismatch=4,gap=6:2;26:1'
-"""Score model for the gap-fill Z-drop test (minimap2 "asm20" scoring). Penalizes mismatches more than the PAV
-alignment score model (relative to matches), which separates diverged alignments from alignments through unrelated
+"""Score model for the alignment finishing Z-drop test (minimap2 "asm20" scoring). Penalizes mismatches more than the
+PAV alignment score model (relative to matches), which separates diverged alignments from alignments through unrelated
 sequence."""
+
+DEFAULT_ALIGN_EXTEND: bool = True
+"""Extend alignment records into adjacent unaligned query sequence (alignment finishing, see pav3.align.merge)."""
 
 DEFAULT_REF_MMI_K: int = 19
 """k-mer size for the reference minimap2 index PAV builds for mapping query segments with mappy."""
@@ -266,6 +272,9 @@ ALIGNMENT_SOURCE_UNALIGNED: int = 2
 
 ALIGNMENT_SOURCE_INS: int = 3
 """Alignment record for inserted sequence of an intra-alignment insertion, mapped by PAV (pav3.align.remap)."""
+
+ALIGNMENT_SOURCE_EXTEND: int = 4
+"""Alignment record extended into adjacent unaligned query sequence by PAV (pav3.align.merge)."""
 
 
 #

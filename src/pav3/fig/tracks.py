@@ -88,6 +88,7 @@ ALIGNMENT_SOURCE_LABEL: dict[int, str] = {
     const.ALIGNMENT_SOURCE_MERGE: 'MERGE',
     const.ALIGNMENT_SOURCE_UNALIGNED: 'UNALIGNED',
     const.ALIGNMENT_SOURCE_INS: 'INS',
+    const.ALIGNMENT_SOURCE_EXTEND: 'EXTEND',
 }
 """Alignment track labels for "alignment_source" values."""
 

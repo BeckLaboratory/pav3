@@ -475,18 +475,19 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
 
     _ConfigParamElement(
         'align_merge', 'bool', const.DEFAULT_ALIGN_MERGE,
-        description='Merge colinear alignment records the aligner fragmented (e.g. at diverged sequence or moderately '
-                    'sized indels). The query and reference between adjacent records are aligned with the alignment '
-                    'score model ("align_score_model"), and the records are merged into one record if the alignment '
-                    'is colinear (see "align_merge_zdrop"). With "align_remap", records mapped from unaligned query '
-                    'sequence between records are merged into colinear neighboring records in a second pass. '
-                    'Variants in merged gaps are called within the merged '
-                    'alignment record instead of by the large variant caller. Alignments before merging are written '
-                    'to "results/{asm_name}/align/{hap}/align_premerge.parquet" ("align_trim-none.parquet" is merged), '
-                    'and merged records get new alignment indexes numbered after the highest pre-merge index. Each '
-                    'candidate junction is reported in "align_merge.parquet", and the regions of merged records '
-                    'aligned by merging (to identify variants called in them) are in '
-                    '"align_merge_filled_loci.parquet".'
+        description='Alignment finishing, first pass: merge colinear alignment records the aligner fragmented (e.g. '
+                    'at diverged sequence or moderately sized indels). The query and reference between adjacent '
+                    'records are aligned with the alignment score model ("align_score_model"), and the records are '
+                    'merged into one record if the alignment is colinear (see "align_merge_zdrop"). In the second '
+                    'pass (see "align_extend" and "align_remap"), extended records and records mapped from '
+                    'unaligned query sequence between records are merged into colinear neighboring records the same '
+                    'way. Variants in merged gaps are called within the merged alignment record instead of by the '
+                    'large variant caller. Alignments before finishing are written to '
+                    '"results/{asm_name}/align/{hap}/align_premerge.parquet" '
+                    '("align_trim-none.parquet" is finished), and merged and extended records get new alignment '
+                    'indexes numbered after the highest pre-merge index. Each candidate junction and record extension '
+                    'is reported in "align_merge.parquet", and the regions of merged and extended records aligned by '
+                    'finishing (to identify variants called in them) are in "align_merge_filled_loci.parquet".'
     ),
     _ConfigParamElement(
         'align_merge_max_gap', 'int', const.DEFAULT_ALIGN_MERGE_MAX_GAP, min=0,
@@ -496,31 +497,53 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
     ),
     _ConfigParamElement(
         'align_merge_flank', 'int', const.DEFAULT_ALIGN_MERGE_FLANK, min=1,
-        description='When merging alignment records, cut each record back by this many aligned bases from the gap '
-                    'and re-align them with the gap so variants near the original record ends are placed with the '
-                    'full context.',
+        description='When merging or extending alignment records (alignment finishing), cut each record back by this '
+                    'many aligned bases from the gap and re-align them with the gap so variants near the original '
+                    'record ends are placed with the full context.',
         advanced=True
     ),
     _ConfigParamElement(
         'align_merge_zdrop', 'float', const.DEFAULT_ALIGN_MERGE_ZDROP, min=0.0,
         description='When merging alignment records, do not merge if the gap alignment score drops by more than this '
                     'value beyond what gap lengths explain (minimap2 Z-drop test scored with '
-                    '"align_merge_zdrop_model"). Prevents aligning through unrelated or inverted sequence. 0 disables '
-                    'the test.',
+                    '"align_merge_zdrop_model"). When extending records ("align_extend"), truncate the extension where '
+                    'the test fails. Prevents aligning through unrelated or inverted sequence. 0 disables the test.',
         advanced=True
     ),
     _ConfigParamElement(
         'align_merge_zdrop_model', 'str', const.DEFAULT_ALIGN_MERGE_ZDROP_MODEL,
-        description='Score model for the Z-drop test when merging alignment records (see "align_merge_zdrop"), as a '
-                    'string argument to agglovar.align.score.get_score_model(). The default is minimap2 "asm20" '
-                    'scoring. Parameters missing from the string take PAV\'s defaults (see "align_score_model").',
+        description='Score model for the Z-drop test when merging or extending alignment records (see '
+                    '"align_merge_zdrop"), as a string argument to agglovar.align.score.get_score_model(). The default '
+                    'is minimap2 "asm20" scoring. Parameters missing from the string take PAV\'s defaults (see '
+                    '"align_score_model").',
         advanced=True
     ),
     _ConfigParamElement(
+        'align_extend', 'bool', const.DEFAULT_ALIGN_EXTEND,
+        description='Alignment finishing, second pass: extend alignment records into adjacent unaligned query sequence '
+                    '(at least "remap_min_len" bases outside every untrimmed record between two records, after '
+                    'merging and mapping), e.g. a mobile element or other high-copy repeat at the edge of a record the '
+                    'aligner did not align. Each unfiltered record bordering the sequence, including records mapped by '
+                    '"align_remap", is cut back by "align_merge_flank" bases '
+                    'and aligned from the cut into the unaligned sequence and the adjacent reference with the '
+                    'alignment score model. The extension ends where it scores best, is truncated where the Z-drop '
+                    'test fails (see "align_merge_zdrop") or before an adjacent insertion and deletion both at least '
+                    '50 bases, and is kept if it adds at least "remap_min_len" query bases to the record and the '
+                    'low-confidence alignment model ("lc_model") does not flag the extended record. Query bases '
+                    'aligned by both records bordering the sequence are resolved by query trimming. Extended records '
+                    'have "alignment_source" 4. Extension runs after "align_remap" maps unaligned sequence, so '
+                    'sequence with a confident placement elsewhere is not aligned to a paralog next to a record. '
+                    'Sequence an extension leaves unaligned is mapped again, and records mapped from it are extended, '
+                    'until no unaligned sequence changes. Extended and mapped records are merged into colinear '
+                    'neighboring records ("align_merge").'
+    ),
+    _ConfigParamElement(
         'align_remap', 'bool', const.DEFAULT_ALIGN_REMAP,
-        description='Map unaligned query sequence between alignment records (at least "remap_min_len" bases outside '
-                    'every untrimmed record, after merging) to the reference with the reference minimap2 index '
-                    '("ref_mmi"), and add the alignments to the untrimmed alignment table before query trimming. '
+        description='Alignment finishing, second pass: map unaligned query sequence between alignment records (at '
+                    'least "remap_min_len" bases outside every untrimmed record, after merging) to the reference with '
+                    'the reference minimap2 index ("ref_mmi"), and add the alignments to the untrimmed alignment table '
+                    'before query trimming. Mapping runs before records are extended into the unaligned sequence that '
+                    'remains (see "align_extend"). '
                     'Repetitive sequence is not mapped (see "remap_max_rep_prop"), and alignments below "min_mapq" are '
                     'not added. New records have "alignment_source" 2 in the alignment tables and are used like other '
                     'alignment records, including for large variant calls.'
@@ -534,7 +557,8 @@ _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
     ),
     _ConfigParamElement(
         'remap_min_len', 'int', const.DEFAULT_REMAP_MIN_LEN, min=1,
-        description='Minimum length of unaligned query sequence ("align_remap") and insertions ("ins_remap") to map.',
+        description='Minimum length of unaligned query sequence ("align_remap") and insertions ("ins_remap") to map, '
+                    'and of unaligned query sequence records are extended into and of extensions ("align_extend").',
         advanced=True
     ),
     _ConfigParamElement(

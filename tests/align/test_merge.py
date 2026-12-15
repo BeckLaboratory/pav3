@@ -13,11 +13,15 @@ import pysam
 import pytest
 
 from pav3 import const
+from pav3.align import merge
 from pav3.align.merge import (
-    FILLED_LOCI_SCHEMA, find_merge_pairs, get_filled_loci, merge_alignments, merge_remapped, zdrop_score
+    DEFAULT_CPX_LEN, _has_cpx_gap,
+    FILLED_LOCI_SCHEMA, MERGE_TABLE_SCHEMA, extend_alignments, find_merge_pairs, get_filled_loci, is_extension_expr,
+    map_and_extend, merge_alignments, merge_remapped, zdrop_score
 )
 from pav3.align.records import check_matched_bases, check_record
-from pav3.align.tables import add_records, sam_to_align_table
+from pav3.align.remap import UNALIGNED_STATUS_SCHEMA
+from pav3.align.tables import add_records, next_align_index, sam_to_align_table
 from pav3.align.trim import trim_alignments_qry
 from pav3.params import get_score_model
 from pav3.seq import rev_compl
@@ -562,3 +566,668 @@ def test_merge_remapped_none(tmp_path):
 
     assert df_none_2.equals(df_none)
     assert df_merge_2.equals(df_merge)
+
+
+#
+# Record extension (second finishing pass)
+#
+
+def _rot(seq: str) -> str:
+    """Substitute every base (no base matches the original at the same position)."""
+    return seq.translate(str.maketrans('ACGT', 'CGTA'))
+
+
+def _extend(data: _Data, df_none: pl.DataFrame, df_merge=None, **kwargs) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Extend records and check the extended table and its extension records."""
+    if df_merge is None:
+        df_merge = pl.DataFrame([], schema=MERGE_TABLE_SCHEMA)
+
+    df_ext, df_merge_ext = extend_alignments(
+        df_none, df_merge, data.ref_fa, data.qry_fa, data.df_qry_fai, **kwargs
+    )
+
+    # Records extended in threads give the same tables
+    df_ext_thr, df_merge_ext_thr = extend_alignments(
+        df_none, df_merge, data.ref_fa, data.qry_fa, data.df_qry_fai, n_threads=2, **kwargs
+    )
+
+    assert df_ext_thr.equals(df_ext)
+    assert df_merge_ext_thr.equals(df_merge_ext)
+
+    assert df_ext.schema == df_none.schema
+    assert df_merge_ext.schema == pl.Schema(MERGE_TABLE_SCHEMA)
+    assert df_merge_ext.head(df_merge.height).drop('align_index').equals(df_merge.drop('align_index'))
+
+    for row in df_ext.iter_rows(named=True):
+        check_record(row, data.df_qry_fai)
+
+    check_matched_bases(df_ext, data.ref_fa, data.qry_fa)
+
+    # Query order follows query position
+    assert df_ext.sort('qry_pos')['qry_order'].to_list() == list(range(df_ext.height))
+
+    df_row = df_merge_ext.filter(is_extension_expr())
+
+    assert df_row.height == df_merge_ext.height - df_merge.height
+    assert (df_row['merge_pass'] == 2).all()
+    assert df_row['gap_ref'].is_null().all()
+
+    # Extended records replace the records they extend
+    max_index = df_none['align_index'].max()
+    df_new = df_ext.filter(pl.col('align_index') > max_index)
+
+    assert (df_new['alignment_source'] == const.ALIGNMENT_SOURCE_EXTEND).all()
+    assert df_ext.height == df_none.height
+    assert df_ext['align_index'].n_unique() == df_ext.height
+
+    # No extension has an adjacent insertion and deletion a fill would reject as complex
+    for row in df_new.iter_rows(named=True):
+        assert not _has_cpx_gap(op.row_to_arr(row['align_ops']), DEFAULT_CPX_LEN)
+    assert set(df_row.filter(pl.col('status') == 'EXTENDED')['align_index']) == set(df_new['align_index'])
+    assert df_row.filter(pl.col('status') != 'EXTENDED')['align_index'].is_null().all()
+
+    return df_ext, df_merge_ext
+
+
+class _LCModel:
+    """Low-confidence alignment model that flags records starting at query position 0."""
+
+    def __call__(self, df: pl.DataFrame, existing_score_model=None, df_qry_fai=None) -> np.ndarray:
+        return (df['qry_pos'] == 0).to_numpy()
+
+
+def _ext_row(df_merge: pl.DataFrame, index: int) -> dict:
+    """Get the extension record of a record."""
+    df = df_merge.filter(is_extension_expr(), pl.coalesce('index_l', 'index_r') == index)
+    assert df.height == 1
+    return df.row(0, named=True)
+
+
+def _index_at(df: pl.DataFrame, ref_pos: int) -> int:
+    """Get the alignment index of the record starting at a reference position."""
+    return df.filter(pl.col('pos') == ref_pos)['align_index'].item()
+
+
+@pytest.mark.parametrize('is_rev', [False, True])
+@pytest.mark.parametrize('side', ['hi', 'lo'])
+def test_extend(tmp_path, side, is_rev):
+    """A record is extended into unaligned query sequence matching the reference next to it."""
+    rng = np.random.default_rng(21)
+    ref_seq = _random_seq(rng, 12_000)
+
+    if side == 'hi':
+        # chr1:5,000-5,200 follows the left record (reference order), then unrelated sequence
+        qry_seq = ref_seq[:5_200] + _rot(ref_seq[5_200:5_600]) + ref_seq[5_600:]
+        exp_pos, exp_end = 0, 5_200
+    else:
+        # chr1:5,400-5,600 precedes the right record
+        qry_seq = ref_seq[:5_000] + _rot(ref_seq[5_000:5_400]) + ref_seq[5_400:]
+        exp_pos, exp_end = 5_400, 12_000
+
+    data = _Data(tmp_path, ref_seq, qry_seq, is_rev=is_rev)
+    data.add(0, 0, 5_000)
+    data.add(5_600, 5_600, 6_400)
+    df_none, _ = data.tables()
+
+    index_lo, index_hi = _index_at(df_none, 0), _index_at(df_none, 5_600)
+    index_ext, index_short = (index_lo, index_hi) if side == 'hi' else (index_hi, index_lo)
+
+    df_ext, df_merge = _extend(data, df_none)
+
+    assert df_merge.height == 2
+
+    row = df_ext.filter(pl.col('alignment_source') == const.ALIGNMENT_SOURCE_EXTEND).row(0, named=True)
+    assert (row['pos'], row['end']) == (exp_pos, exp_end)
+    assert row['end'] - row['pos'] == row['qry_end'] - row['qry_pos']  # Exact match
+    assert row['is_rev'] == is_rev
+    assert row['mapq'] == 60
+    assert row['score'] == 2 * (row['end'] - row['pos'])
+
+    # The record on the other side is not extended
+    assert df_ext.filter(pl.col('align_index') == index_short).height == 1
+    assert df_ext.filter(pl.col('align_index') == index_ext).height == 0
+
+    # Extension records: the extended record is left of the segment on the query if it extends forward on the query
+    is_left = (side == 'hi') != is_rev
+    ext = _ext_row(df_merge, index_ext)
+    short = _ext_row(df_merge, index_short)
+
+    assert (ext['index_l'], ext['index_r']) == ((index_ext, None) if is_left else (None, index_ext))
+    assert (short['index_l'], short['index_r']) == ((None, index_short) if is_left else (index_short, None))
+    assert (ext['status'], short['status']) == ('EXTENDED', 'SHORT')
+    assert ext['gap_qry'] == short['gap_qry'] == 600
+    assert ext['align_index'] == row['align_index']
+    assert ext['seam_match']
+    assert (ext['fill_x'], ext['fill_ins'], ext['fill_del'], ext['fill_zdrop']) == (0, 0, 0, 0.0)
+
+    # The extension starts at the cut point (50 aligned bases from the segment)
+    if side == 'hi':
+        assert (ext['fill_pos'], ext['fill_end']) == (4_950, 5_200)
+    else:
+        assert (ext['fill_pos'], ext['fill_end']) == (5_400, 5_650)
+
+    assert ext['fill_eq'] == 250
+
+    # Filled loci: the extension with the extended record on its side
+    df_filled = get_filled_loci(df_merge)
+    assert df_filled.schema == pl.Schema(FILLED_LOCI_SCHEMA)
+    assert df_filled.height == 1
+
+    locus = df_filled.row(0, named=True)
+    assert (locus['pos'], locus['end']) == (ext['fill_pos'], ext['fill_end'])
+    assert (locus['qry_pos'], locus['qry_end']) == (ext['fill_qry_pos'], ext['fill_qry_end'])
+    assert locus['align_index'] == row['align_index']
+    assert locus['flank_align_index'] == ({'up': index_ext, 'dn': None} if is_left else {'up': None, 'dn': index_ext})
+    assert row['qry_pos'] <= locus['qry_pos'] and locus['qry_end'] <= row['qry_end']
+
+
+@pytest.mark.parametrize('is_rev', [False, True])
+def test_extend_both_ends(tmp_path, is_rev):
+    """A record with unaligned sequence on both sides is extended at both ends into one record."""
+    rng = np.random.default_rng(22)
+    ref_seq = _random_seq(rng, 10_000)
+
+    qry_seq = (
+        ref_seq[:3_000] + _rot(ref_seq[3_000:3_500]) + ref_seq[3_500:6_700] + _rot(ref_seq[6_700:7_000])
+        + ref_seq[7_000:]
+    )
+
+    data = _Data(tmp_path, ref_seq, qry_seq, is_rev=is_rev)
+    data.add(0, 0, 3_000)
+    data.add(3_700, 3_700, 2_600)
+    data.add(7_000, 7_000, 3_000)
+    df_none, _ = data.tables()
+
+    index_mid = _index_at(df_none, 3_700)
+
+    df_ext, df_merge = _extend(data, df_none)
+
+    df_new = df_ext.filter(pl.col('alignment_source') == const.ALIGNMENT_SOURCE_EXTEND)
+    assert df_new.height == 1
+
+    row = df_new.row(0, named=True)
+    assert (row['pos'], row['end']) == (3_500, 6_700)
+    assert row['end'] - row['pos'] == row['qry_end'] - row['qry_pos']
+
+    df_row = df_merge.filter(pl.coalesce('index_l', 'index_r') == index_mid).sort('fill_pos')
+    assert df_row['status'].to_list() == ['EXTENDED', 'EXTENDED']
+    assert df_row['align_index'].to_list() == [row['align_index']] * 2
+    assert df_row.select('fill_pos', 'fill_end').rows() == [(3_500, 3_750), (6_250, 6_700)]
+
+    assert sorted(df_merge['status'].to_list()) == ['EXTENDED', 'EXTENDED', 'SHORT', 'SHORT']
+    assert get_filled_loci(df_merge).height == 2
+
+
+@pytest.mark.parametrize(('n_match', 'status'), [(49, 'SHORT'), (50, 'EXTENDED')])
+def test_extend_min_len(tmp_path, n_match, status):
+    """An extension is applied if it adds at least the minimum number of query bases to the record."""
+    rng = np.random.default_rng(23)
+    ref_seq = _random_seq(rng, 12_000)
+
+    qry_seq = ref_seq[:5_000 + n_match] + _rot(ref_seq[5_000 + n_match:5_600]) + ref_seq[5_600:]
+
+    data = _Data(tmp_path, ref_seq, qry_seq)
+    data.add(0, 0, 5_000)
+    data.add(5_600, 5_600, 6_400)
+    df_none, _ = data.tables()
+
+    df_ext, df_merge = _extend(data, df_none, min_len=50)
+
+    ext = _ext_row(df_merge, _index_at(df_none, 0))
+    assert ext['status'] == status
+    assert ext['fill_end'] == 5_000 + n_match  # Reported for short extensions
+
+    if status == 'SHORT':
+        assert df_ext.equals(df_none)
+    else:
+        assert df_ext.filter(pl.col('alignment_source') == const.ALIGNMENT_SOURCE_EXTEND)['end'].to_list() == [5_050]
+
+
+def test_extend_no_cut_and_filtered(tmp_path):
+    """Records too short to cut back are not extended, and filtered records are not tried."""
+    rng = np.random.default_rng(24)
+    ref_seq = _random_seq(rng, 20_000)
+
+    # Unaligned sequence matching the reference next to every record
+    data = _Data(tmp_path, ref_seq, ref_seq)
+    data.add(1_000, 1_000, 40)          # Short record (no cut point 50 bases from its end)
+    data.add(1_200, 1_200, 5_000)       # Filtered record (MAPQ)
+    data.add(6_300, 6_300, 5_000)
+    data.add(11_400, 11_400, 8_600)
+    df_none, _ = data.tables()
+
+    index_short = _index_at(df_none, 1_000)
+    index_filter = _index_at(df_none, 1_200)
+    df_none = df_none.with_columns(
+        mapq=pl.when(pl.col('align_index') == index_filter).then(0).otherwise('mapq'),
+        filter=pl.when(pl.col('align_index') == index_filter).then(pl.lit(['MAPQ'])).otherwise('filter'),
+    )
+
+    df_ext, df_merge = _extend(data, df_none)
+
+    # Short record: high end has no cut point, low end is not between records (start of the query is not tried)
+    no_cut = _ext_row(df_merge, index_short)
+    assert no_cut['status'] == 'NO_CUT'
+    assert no_cut['fill_pos'] is None and no_cut['flank_up'] is None
+
+    # Filtered record: not tried
+    assert df_merge.filter(pl.coalesce('index_l', 'index_r') == index_filter).height == 0
+    assert df_ext.filter(pl.col('align_index') == index_filter).row(0, named=True)['end'] == 6_200
+
+    # The other two records are extended across the segments next to them (the extensions overlap on the query)
+    df_new = df_ext.filter(pl.col('alignment_source') == const.ALIGNMENT_SOURCE_EXTEND).sort('pos')
+    assert df_new.select('pos', 'end').rows() == [(6_200, 11_400), (11_300, 20_000)]
+
+
+def test_extend_overlap_query_trimmed(tmp_path):
+    """Both records bordering a segment may align the same query bases, query trimming resolves them."""
+    rng = np.random.default_rng(25)
+    rep = _random_seq(rng, 300)
+
+    # Repeat copies at chr1:5,000-5,300 and chr1:7,700-8,000, the query deletes chr1:5,300-8,000 (one copy remains)
+    ref_seq = _random_seq(rng, 5_000) + rep + _random_seq(rng, 2_400) + rep + _random_seq(rng, 4_000)
+    qry_seq = ref_seq[:5_300] + ref_seq[8_000:]
+
+    data = _Data(tmp_path, ref_seq, qry_seq)
+    data.add(0, 0, 5_000)
+    data.add(8_000, 5_300, 4_000)
+    df_none, _ = data.tables()
+
+    df_ext, df_merge = _extend(data, df_none)
+
+    assert df_merge['status'].to_list() == ['EXTENDED', 'EXTENDED']
+
+    df_new = df_ext.sort('qry_pos')
+    assert df_new.select('pos', 'end', 'qry_pos', 'qry_end').rows() == [
+        (0, 5_300, 0, 5_300), (7_700, 12_000, 5_000, 9_300)
+    ]
+
+    # Query trimming removes the redundant copy from one record
+    df_qry = trim_alignments_qry(df_ext, data.df_qry_fai).sort('qry_pos')
+    assert df_qry.height == 2
+    assert df_qry['qry_end'][0] <= df_qry['qry_pos'][1]
+    assert df_qry['qry_end'][1] - df_qry['qry_pos'][0] == 9_300
+
+
+@pytest.mark.parametrize('zdrop', [200.0, 10.0])
+def test_extend_zdrop(tmp_path, zdrop):
+    """An extension is truncated where the Z-drop test fails."""
+    rng = np.random.default_rng(26)
+    ref_seq = _random_seq(rng, 12_000)
+
+    # A 20 bp mismatch cluster, then 180 bp matching, then unrelated sequence
+    qry_seq = (
+        ref_seq[:5_200] + _rot(ref_seq[5_200:5_220]) + ref_seq[5_220:5_400] + _rot(ref_seq[5_400:5_600])
+        + ref_seq[5_600:]
+    )
+
+    data = _Data(tmp_path, ref_seq, qry_seq)
+    data.add(0, 0, 5_000)
+    data.add(5_600, 5_600, 6_400)
+    df_none, _ = data.tables()
+
+    df_ext, df_merge = _extend(data, df_none, zdrop=zdrop)
+
+    ext = _ext_row(df_merge, _index_at(df_none, 0))
+    n_diff = ext['fill_x'] + ext['fill_ins'] + ext['fill_del']
+
+    assert ext['status'] == 'EXTENDED'
+    assert ext['fill_zdrop'] <= zdrop
+
+    if zdrop == 200.0:
+        # Through the cluster
+        assert ext['fill_end'] == 5_400
+        assert n_diff > 0
+    else:
+        # Stops at the cluster (a gap may shift left by a base that matches by chance)
+        assert 5_190 <= ext['fill_end'] <= 5_200
+        assert n_diff == 0
+
+
+@pytest.mark.parametrize('is_rev', [False, True])
+def test_extend_low_end_left_aligned(tmp_path, is_rev):
+    """Gaps in extensions at the low end of a record are placed leftmost on the reference."""
+    rng = np.random.default_rng(27)
+
+    # chr1:5,480-5,500 is (AC)10, the query deletes one copy of AC
+    ref_seq = _random_seq(rng, 5_478) + 'TT' + 'AC' * 10 + 'GG' + _random_seq(rng, 6_500)
+    qry_seq = ref_seq[:5_000] + _rot(ref_seq[5_000:5_400]) + ref_seq[5_400:5_480] + ref_seq[5_482:]
+
+    data = _Data(tmp_path, ref_seq, qry_seq, is_rev=is_rev)
+    data.add(0, 0, 5_000)
+    data.add(5_600, 5_598, len(ref_seq) - 5_600)
+    df_none, _ = data.tables()
+
+    df_ext, df_merge = _extend(data, df_none)
+
+    row = df_ext.filter(pl.col('alignment_source') == const.ALIGNMENT_SOURCE_EXTEND).row(0, named=True)
+    assert row['pos'] == 5_400
+
+    var = _var_ops(row, len(qry_seq))
+    assert [(code, ref_pos, ref_end) for code, ref_pos, ref_end, _, _ in var] == [(op.D, 5_480, 5_482)]
+
+
+def test_extend_none(tmp_path):
+    """Tables without unaligned sequence between records are returned unchanged."""
+    rng = np.random.default_rng(28)
+    ref_seq = _random_seq(rng, 3_000)
+
+    data = _Data(tmp_path, ref_seq, ref_seq)
+    data.add(0, 0, 1_500)
+    data.add(1_500, 1_500, 1_500)
+    df_none, _ = data.tables()
+
+    df_merge = pl.DataFrame([], schema=MERGE_TABLE_SCHEMA)
+    df_ext, df_merge_ext = extend_alignments(df_none, df_merge, data.ref_fa, data.qry_fa, data.df_qry_fai)
+
+    assert df_ext.equals(df_none)
+    assert df_merge_ext.equals(df_merge)
+
+
+def test_extend_merged_records(tmp_path):
+    """Merge table records follow extended records through both finishing passes."""
+    rng = np.random.default_rng(29)
+    ref_seq = _random_seq(rng, 20_000)
+
+    # Two 30 bp mismatch clusters between the records
+    qry_seq = (
+        ref_seq[:5_200] + _rot(ref_seq[5_200:5_230]) + ref_seq[5_230:5_600] + _rot(ref_seq[5_600:5_630])
+        + ref_seq[5_630:]
+    )
+
+    data = _Data(tmp_path, ref_seq, qry_seq)
+    data.add(0, 0, 2_500)
+    data.add(2_500, 2_500, 2_500)       # Merged with the first record in the first pass
+    data.add(5_230, 5_230, 370)         # M: mapped from the unaligned sequence (after extension)
+    data.add(6_000, 6_000, 14_000)
+    df_none_all, _ = data.tables()
+
+    index_m = _index_at(df_none_all, 5_230)
+    df_m = df_none_all.filter(pl.col('align_index') == index_m).with_columns(
+        alignment_source=pl.lit(const.ALIGNMENT_SOURCE_UNALIGNED, pl.Int8)
+    )
+    df_none = df_none_all.filter(pl.col('align_index') != index_m)
+
+    # First pass: the first two records merge, the junction with the last record is rejected (Z-drop)
+    df_none, df_merge = merge_alignments(
+        df_none, trim_alignments_qry(df_none, data.df_qry_fai), data.ref_fa, data.qry_fa, data.df_qry_fai, zdrop=10
+    )
+
+    assert df_merge['status'].to_list() == ['MERGED', 'ZDROP']
+    index_merged = df_merge['align_index'][0]
+
+    # Extension stops at the mismatch clusters
+    df_none, df_merge = _extend(data, df_none, df_merge, zdrop=10)
+
+    df_ext = df_merge.filter(is_extension_expr()).sort('fill_pos')
+    assert df_ext['status'].to_list() == ['EXTENDED', 'EXTENDED']
+    assert df_ext.select('fill_pos', 'fill_end').rows() == [(4_950, 5_200), (5_630, 6_050)]
+
+    # The first-pass merged record was extended
+    assert df_ext['index_l'][0] == index_merged
+    assert df_merge['align_index'][0] == df_ext['align_index'][0]
+
+    # Second pass through the mapped record
+    df_none = add_records(df_none, df_m)
+
+    df_none, df_merge = merge_remapped(
+        df_none, df_merge, data.df_qry_fai, ref_fa_filename=data.ref_fa, qry_fa_filename=data.qry_fa,
+    )
+
+    assert df_none.height == 1
+
+    row = df_none.row(0, named=True)
+    check_record(row, data.df_qry_fai)
+    check_matched_bases(df_none, data.ref_fa, data.qry_fa)
+    assert (row['pos'], row['end']) == (0, 20_000)
+
+    # Every record of the merge table points to the final record
+    assert sorted(zip(df_merge['merge_pass'], df_merge['status'])) == [
+        (1, 'MERGED'), (1, 'ZDROP'), (2, 'EXTENDED'), (2, 'EXTENDED'), (2, 'MERGED'), (2, 'MERGED')
+    ]
+    assert df_merge['align_index'].to_list() == [row['align_index']] * 6
+
+    df_filled = get_filled_loci(df_merge)
+    assert sorted(df_filled['merge_pass'].to_list()) == [1, 2, 2, 2, 2]
+    assert (df_filled['align_index'] == row['align_index']).all()
+
+
+def test_extend_cpx(tmp_path):
+    """An extension stops before an adjacent insertion and deletion that a fill would reject as complex."""
+    rng = np.random.default_rng(34)
+    ref_seq = _random_seq(rng, 12_000)
+    ref_seq = ref_seq[:5_000] + 'C' * 60 + ref_seq[5_060:]
+
+    # 60 bp of poly-C replaced by poly-A after the left record, then matching sequence
+    qry_seq = ref_seq[:5_000] + 'A' * 60 + ref_seq[5_060:]
+
+    data = _Data(tmp_path, ref_seq, qry_seq)
+    data.add(0, 0, 5_000)
+    data.add(5_600, 5_600, 6_400)
+    df_none, _ = data.tables()
+
+    df_ext, df_merge = _extend(data, df_none)
+
+    # The left record stops at the replaced sequence, and the right record is extended to it
+    left, right = _ext_row(df_merge, _index_at(df_none, 0)), _ext_row(df_merge, _index_at(df_none, 5_600))
+    assert left['status'] == 'SHORT'
+    assert right['status'] == 'EXTENDED'
+    assert (right['fill_pos'], right['fill_qry_pos']) == (5_060, 5_060)
+
+    df_ext_none, df_ext_merge = extend_alignments(
+        df_none, pl.DataFrame([], schema=MERGE_TABLE_SCHEMA), data.ref_fa, data.qry_fa, data.df_qry_fai, cpx_len=100
+    )
+
+    # A longer complex length lets the left record extend through it
+    assert _ext_row(df_ext_merge, _index_at(df_none, 0))['status'] == 'EXTENDED'
+
+
+def test_extend_lc(tmp_path):
+    """An extension is not applied if the low-confidence alignment model flags the extended record."""
+    rng = np.random.default_rng(35)
+    ref_seq = _random_seq(rng, 20_000)
+
+    data = _Data(tmp_path, ref_seq, ref_seq)
+    data.add(0, 0, 5_000)
+    data.add(5_600, 5_600, 14_400)
+    df_none, _ = data.tables()
+
+    df_ext, df_merge = _extend(data, df_none, lc_model=_LCModel())
+
+    # The left record is flagged after extending, so it is kept as it was
+    assert df_merge.select('index_l', 'index_r', 'status').rows() == [
+        (_index_at(df_none, 0), None, 'LCALIGN'), (None, _index_at(df_none, 5_600), 'EXTENDED')
+    ]
+    assert df_merge['align_index'][0] is None
+
+    assert df_ext.filter(pl.col('qry_pos') == 0).drop('qry_order').equals(
+        df_none.filter(pl.col('qry_pos') == 0).drop('qry_order')
+    )
+    assert df_ext['filter'].list.len().sum() == 0
+    assert df_ext.filter(pl.col('alignment_source') == const.ALIGNMENT_SOURCE_EXTEND)['qry_pos'].to_list() == [5_000]
+
+
+def test_extend_unknown_bases(tmp_path):
+    """Extensions stop before unknown bases, which would otherwise match unknown bases in the reference."""
+    rng = np.random.default_rng(38)
+    ref_seq = _random_seq(rng, 12_000)
+    ref_seq = ref_seq[:5_200] + 'N' * 300 + ref_seq[5_500:]
+
+    data = _Data(tmp_path, ref_seq, ref_seq)
+    data.add(0, 0, 5_000)
+    data.add(5_600, 5_600, 6_400)
+    df_none, _ = data.tables()
+
+    df_ext, df_merge = _extend(data, df_none)
+
+    assert df_merge['status'].to_list() == ['EXTENDED', 'EXTENDED']
+    assert df_ext.sort('qry_pos').select('pos', 'end', 'qry_pos', 'qry_end').rows() == [
+        (0, 5_200, 0, 5_200), (5_500, 12_000, 5_500, 12_000),
+    ]
+
+
+def test_extend_merge_remapped(tmp_path):
+    """Records extended through the same unaligned sequence are merged in the second pass with nothing to map."""
+    rng = np.random.default_rng(36)
+    ref_seq = _random_seq(rng, 20_000)
+
+    data = _Data(tmp_path, ref_seq, ref_seq)
+    data.add(0, 0, 5_000)
+    data.add(5_600, 5_600, 14_400)
+    df_none, _ = data.tables()
+
+    df_none, df_merge = _extend(data, df_none)
+    assert df_merge['status'].to_list() == ['EXTENDED', 'EXTENDED']
+
+    df_none, df_merge = merge_remapped(
+        df_none, df_merge, data.df_qry_fai, ref_fa_filename=data.ref_fa, qry_fa_filename=data.qry_fa,
+    )
+
+    assert df_none.height == 1
+
+    row = df_none.row(0, named=True)
+    check_record(row, data.df_qry_fai)
+    check_matched_bases(df_none, data.ref_fa, data.qry_fa)
+    assert (row['pos'], row['end'], row['qry_pos'], row['qry_end']) == (0, 20_000, 0, 20_000)
+
+    assert sorted(df_merge['status'].to_list()) == ['EXTENDED', 'EXTENDED', 'MERGED']
+    assert df_merge['align_index'].to_list() == [row['align_index']] * 3
+
+
+#
+# Mapping and extension rounds (second finishing pass)
+#
+
+def _stub_map(placements: dict[tuple[int, int], pl.DataFrame], calls: list[list[tuple[int, int]]]):
+    """Get a stand-in for :func:`pav3.align.remap.map_unaligned` that places records for given segments.
+
+    :param placements: Records to add when a segment with these query coordinates is mapped.
+    :param calls: Query coordinates of the segments mapped by each call are appended to this list.
+    """
+    def map_unaligned(df_none, segments, **kwargs):
+        segs = segments.select('qry_pos', 'qry_end').rows()
+        calls.append(segs)
+
+        df_seg = segments.with_columns(
+            qry_len=pl.col('qry_end') - pl.col('qry_pos'),
+            n_seed=pl.lit(None), n_seed_rep=pl.lit(None),
+            status=pl.Series(['MAPPED' if seg in placements else 'NO_HIT' for seg in segs], dtype=pl.String),
+            n_record=pl.Series([placements[seg].height if seg in placements else 0 for seg in segs]),
+        ).cast(UNALIGNED_STATUS_SCHEMA)
+
+        df_new = [placements[seg] for seg in segs if seg in placements]
+
+        if df_new:
+            df_none = add_records(df_none, pl.concat(df_new).with_columns(
+                align_index=(pl.int_range(pl.len()) + next_align_index(df_none)).cast(df_none.schema['align_index']),
+                alignment_source=pl.lit(const.ALIGNMENT_SOURCE_UNALIGNED),
+            ))
+
+        return df_none, df_seg
+
+    return map_unaligned
+
+
+def _rounds_data(tmp_path: Path) -> tuple[_Data, pl.DataFrame, pl.DataFrame]:
+    """Get records around an unaligned segment that is mapped after the left record is extended.
+
+    The unaligned segment (query 5,000-6,000) does not map. The reference after the left record matches the first 200
+    bases, and the rest of the segment maps in the second round (query 5,400-5,800 to chr1:20,000-20,400). The 100 bases
+    before it on the query match the reference before chr1:20,000, the other unaligned bases match nothing.
+
+    :returns: Test data, the untrimmed table, and the record mapped in the second round.
+    """
+    rng = np.random.default_rng(37)
+    ref_seq = _random_seq(rng, 30_000)
+
+    qry_seq = (
+        ref_seq[:5_200] + _rot(ref_seq[5_200:5_300]) + ref_seq[19_900:20_400] + _rot(ref_seq[5_800:6_000])
+        + ref_seq[6_000:12_000]
+    )
+
+    data = _Data(tmp_path, ref_seq, qry_seq)
+    data.add(0, 0, 5_000)
+    data.add(6_000, 6_000, 6_000)
+    df_none, _ = data.tables()
+
+    data.add(20_000, 5_400, 400)
+    df_all, _ = data.tables()
+
+    return data, df_none, df_all.filter(pl.col('pos') == 20_000)
+
+
+def test_map_and_extend_rounds(tmp_path, monkeypatch):
+    """Mapping and extension alternate until no unaligned sequence changes, and records mapped later are extended."""
+    data, df_none, df_mapped = _rounds_data(tmp_path)
+    index_l, index_r = _index_at(df_none, 0), _index_at(df_none, 6_000)
+
+    calls = []
+    monkeypatch.setattr(merge, 'map_unaligned', _stub_map({(5_200, 6_000): df_mapped}, calls))
+
+    df_ext, df_merge, df_seg = map_and_extend(
+        df_none, pl.DataFrame([], schema=MERGE_TABLE_SCHEMA), data.ref_fa, data.qry_fa, data.df_qry_fai,
+        align_seed=object(),
+    )
+
+    # Round 1 maps the segment, round 2 what the left record's extension left, and round 3 what the mapped record's
+    # extension left. Segments a mapping left that no extension changed are not mapped again (5,800-6,000).
+    assert calls == [[(5_000, 6_000)], [(5_200, 6_000)], [(5_200, 5_300)]]
+    assert df_seg.select('round', 'qry_pos', 'qry_end', 'status').rows() == [
+        (1, 5_000, 6_000, 'NO_HIT'), (2, 5_200, 6_000, 'MAPPED'), (3, 5_200, 5_300, 'NO_HIT'),
+    ]
+
+    # The left record and the mapped record are extended toward each other
+    assert df_ext.sort('qry_pos').select('pos', 'end', 'qry_pos', 'qry_end', 'alignment_source').rows() == [
+        (0, 5_200, 0, 5_200, const.ALIGNMENT_SOURCE_EXTEND),
+        (19_900, 20_400, 5_300, 5_800, const.ALIGNMENT_SOURCE_EXTEND),
+        (6_000, 12_000, 6_000, 12_000, const.ALIGNMENT_SOURCE_ALIGNER),
+    ]
+
+    for row in df_ext.iter_rows(named=True):
+        check_record(row, data.df_qry_fai)
+
+    check_matched_bases(df_ext, data.ref_fa, data.qry_fa)
+
+    # Each record end is tried once (the left record extended in round 1 is not tried again in round 2)
+    index_mapped = next_align_index(df_none) + 1  # After the left record's extension
+    df_row = df_merge.filter(is_extension_expr())
+
+    assert df_row.height == df_merge.height == 4
+    assert df_row.select('index_l', 'index_r', 'status').rows() == [
+        (index_l, None, 'EXTENDED'), (None, index_r, 'SHORT'),
+        (index_mapped, None, 'SHORT'), (None, index_mapped, 'EXTENDED'),  # High reference end first
+    ]
+    assert set(df_row['align_index'].drop_nulls()) == set(
+        df_ext.filter(pl.col('alignment_source') == const.ALIGNMENT_SOURCE_EXTEND)['align_index']
+    )
+
+
+def test_map_and_extend_one_step(tmp_path, monkeypatch):
+    """Without mapping, records are extended once. Without extension, unaligned sequence is mapped once."""
+    data, df_none, df_mapped = _rounds_data(tmp_path)
+    df_merge = pl.DataFrame([], schema=MERGE_TABLE_SCHEMA)
+
+    # Extension only
+    df_ext, df_merge_ext, df_seg = map_and_extend(
+        df_none, df_merge, data.ref_fa, data.qry_fa, data.df_qry_fai, align_seed=None,
+    )
+
+    df_ext_exp, df_merge_exp = extend_alignments(df_none, df_merge, data.ref_fa, data.qry_fa, data.df_qry_fai)
+
+    assert df_ext.equals(df_ext_exp)
+    assert df_merge_ext.equals(df_merge_exp)
+    assert df_seg.schema == pl.Schema(UNALIGNED_STATUS_SCHEMA | {'round': pl.Int32})
+    assert df_seg.height == 0
+
+    # Mapping only
+    calls = []
+    monkeypatch.setattr(merge, 'map_unaligned', _stub_map({(5_000, 6_000): df_mapped}, calls))
+
+    df_map, df_merge_map, df_seg = map_and_extend(
+        df_none, df_merge, data.ref_fa, data.qry_fa, data.df_qry_fai, align_seed=object(), extend=False,
+    )
+
+    assert calls == [[(5_000, 6_000)]]
+    assert df_seg.select('round', 'status').rows() == [(1, 'MAPPED')]
+    assert df_map.height == 3
+    assert df_merge_map.equals(df_merge)

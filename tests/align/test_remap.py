@@ -15,6 +15,7 @@ import pytest
 from pav3 import const
 from pav3.align import remap
 from pav3.align.features import FeatureGenerator
+from pav3.align.merge import MERGE_TABLE_SCHEMA, extend_alignments, map_and_extend
 from pav3.align.records import check_matched_bases, check_record
 from pav3.align.tables import sam_to_align_table
 from pav3.align.trim import trim_alignments_qry
@@ -36,7 +37,66 @@ def _mutate(seq: str, rng: np.random.Generator, rate: float) -> str:
     return ''.join(seq)
 
 
-class _Data:
+def _repeat_chrom(rng: np.random.Generator, n: int, element: str, pos_range: np.ndarray) -> list[str]:
+    """Get random sequence (as a list of bases) with 40 diverged copies of a repeat element."""
+    chrom = list(_rand(rng, n))
+
+    for p in rng.choice(pos_range, 40, replace=False):
+        chrom[p:p + len(element)] = list(_mutate(element, rng, 0.03))
+
+    return chrom
+
+
+class _Inputs:
+    """Indexed reference and query FASTA files, a reference minimap2 index, and alignment records read from SAM."""
+
+    def __init__(self, path: Path, ref: dict[str, str], qry: str):
+        self.ref = ref
+        self.ref_fa = str(path / 'ref.fa')
+        self.qry_fa = str(path / 'qry.fa')
+        self.path = path
+
+        with open(self.ref_fa, 'w') as out_file:
+            out_file.write(''.join(f'>{name}\n{seq}\n' for name, seq in ref.items()))
+
+        with open(self.qry_fa, 'w') as out_file:
+            out_file.write(f'>q1\n{qry}\n')
+
+        pysam.faidx(self.ref_fa)
+        pysam.faidx(self.qry_fa)
+
+        self.mmi = str(path / 'ref.mmi')
+        build_mmi(self.ref_fa, self.mmi)
+
+        self.df_qry_fai = pl.DataFrame({'qry_id': ['q1'], 'len': [len(qry)]})
+
+    def align_table(self, records: list[tuple[int, int, int]]) -> pl.DataFrame:
+        """Get an alignment table of forward exact-match records on chr1, each (ref_pos, qry_pos, length)."""
+        qry_len = self.df_qry_fai['len'][0]
+        sam_records = []
+
+        for i, (ref_pos, qry_pos, length) in enumerate(records):
+            clip_r = qry_len - qry_pos - length
+            cigar = (f'{qry_pos}H' if qry_pos else '') + f'{length}=' + (f'{clip_r}H' if clip_r else '')
+            sam_records.append(f'q1\t{2048 if i else 0}\tchr1\t{ref_pos + 1}\t60\t{cigar}\t*\t0\t0\t*\t*')
+
+        sam_path = self.path / 'align.sam'
+
+        with open(sam_path, 'w') as out_file:
+            out_file.write('@HD\tVN:1.6\n')
+            out_file.write(''.join(f'@SQ\tSN:{name}\tLN:{len(seq)}\n' for name, seq in self.ref.items()))
+            out_file.write(''.join(f'{record}\n' for record in sam_records))
+
+        return sam_to_align_table(sam_path=sam_path, df_qry_fai=self.df_qry_fai, min_mapq=MIN_MAPQ)
+
+    def seed(self) -> AlignSeed:
+        """Get a seed object with remapping options and a repeat threshold for this small reference."""
+        return AlignSeed(
+            self.mmi, rep_occ=10, preset=remap.REMAP_PRESET, map_opt=remap.REMAP_MAP_OPT, ref_fa_filename=self.ref_fa
+        )
+
+
+class _Data(_Inputs):
     """Reference, query, and alignment records of the query's flanks.
 
     Query "q1" alternates flanks copied from chr1 (aligned records) with segments between them:
@@ -54,12 +114,7 @@ class _Data:
         rng = np.random.default_rng(11)
 
         element = _rand(rng, 300)
-        chr1 = list(_rand(rng, 200_000))
-
-        for p in rng.choice(np.arange(1000, 199_000, 2000), 40, replace=False):
-            chr1[p:p + 300] = list(_mutate(element, rng, 0.03))
-
-        self.chr1 = ''.join(chr1)
+        self.chr1 = ''.join(_repeat_chrom(rng, 200_000, element, np.arange(1000, 199_000, 2000)))
         chr2 = _rand(rng, 100_000)
         self.chr2 = chr2[:60_000] + chr2[30_000:30_400] + chr2[60_400:]
 
@@ -93,43 +148,10 @@ class _Data:
 
         self.qry = ''.join(qry)
 
-        self.ref_fa = str(path / 'ref.fa')
-        self.qry_fa = str(path / 'qry.fa')
+        super().__init__(path, {'chr1': self.chr1, 'chr2': self.chr2}, self.qry)
 
-        with open(self.ref_fa, 'w') as out_file:
-            out_file.write(f'>chr1\n{self.chr1}\n>chr2\n{self.chr2}\n')
-
-        with open(self.qry_fa, 'w') as out_file:
-            out_file.write(f'>q1\n{self.qry}\n')
-
-        pysam.faidx(self.ref_fa)
-        pysam.faidx(self.qry_fa)
-
-        self.mmi = str(path / 'ref.mmi')
-        build_mmi(self.ref_fa, self.mmi)
-
-        self.df_qry_fai = pl.DataFrame({'qry_id': ['q1'], 'len': [len(self.qry)]})
-
-        # Flank records
-        sam_path = path / 'align.sam'
-
-        with open(sam_path, 'w') as out_file:
-            out_file.write('@HD\tVN:1.6\n')
-            out_file.write(f'@SQ\tSN:chr1\tLN:{len(self.chr1)}\n@SQ\tSN:chr2\tLN:{len(self.chr2)}\n')
-
-            for i, (ref_pos, qry_pos, length) in enumerate(self.flanks):
-                clip_r = len(self.qry) - qry_pos - length
-                cigar = (f'{qry_pos}H' if qry_pos else '') + f'{length}=' + (f'{clip_r}H' if clip_r else '')
-                out_file.write(f'q1\t{2048 if i else 0}\tchr1\t{ref_pos + 1}\t60\t{cigar}\t*\t0\t0\t*\t*\n')
-
-        self.df_none = sam_to_align_table(sam_path=sam_path, df_qry_fai=self.df_qry_fai, min_mapq=MIN_MAPQ)
+        self.df_none = self.align_table(self.flanks)
         self.df_qry = trim_alignments_qry(self.df_none, self.df_qry_fai)
-
-    def seed(self) -> AlignSeed:
-        """Get a seed object with remapping options and a repeat threshold for this small reference."""
-        return AlignSeed(
-            self.mmi, rep_occ=10, preset=remap.REMAP_PRESET, map_opt=remap.REMAP_MAP_OPT, ref_fa_filename=self.ref_fa
-        )
 
 
 @pytest.fixture(scope='module')
@@ -305,6 +327,35 @@ def test_map_unaligned_none(data):
 
     assert df_seg.height == 0
     assert df_none.equals(data.df_none)
+
+
+def test_map_unaligned_segments(data):
+    """Given segments are mapped as they are when all segments are mapped."""
+    kwargs = dict(
+        qry_fa_filename=data.qry_fa, df_qry_fai=data.df_qry_fai, align_seed=data.seed(), min_mapq=MIN_MAPQ,
+    )
+
+    df_all, df_seg_all = remap.map_unaligned(df_none=data.df_none, **kwargs)
+    assert df_seg_all.schema == pl.Schema(remap.UNALIGNED_STATUS_SCHEMA)
+
+    subset = [data.seg_pos[name] for name in ('uniq_fwd', 'split')]
+    df_subset = df_seg_all.filter(
+        pl.struct('qry_pos', 'qry_end').is_in([{'qry_pos': p, 'qry_end': e} for p, e in subset])
+    )
+
+    df_none, df_seg = remap.map_unaligned(
+        df_none=data.df_none, segments=df_subset.select(remap.UNALIGNED_SEGMENT_SCHEMA.keys()), **kwargs
+    )
+
+    assert df_seg.equals(df_subset)
+
+    # Records of the given segments are the same (indexes differ)
+    def mapped(df):
+        return _rows(df.filter(pl.col('alignment_source') == const.ALIGNMENT_SOURCE_UNALIGNED))
+
+    in_subset = [row for row in mapped(df_all) if any(p <= row[3] and row[4] <= e for p, e in subset)]
+    assert len(in_subset) == 3
+    assert mapped(df_none) == in_subset
 
 
 def test_map_insertions(data):
@@ -500,3 +551,98 @@ def test_trim_overlapping(data):
     df_grp = df_ovl.with_columns(pl.Series('seq_index', [0, 0]))
     df_trim_grp = remap._trim_overlapping(df_grp, data.df_qry_fai, None, group='seq_index')
     assert df_trim_grp.drop('seq_index').equals(df_trim)
+
+
+def _rows(df: pl.DataFrame) -> list[tuple]:
+    """Get the coordinates and source of records in query order."""
+    return df.sort('qry_pos').select('chrom', 'pos', 'end', 'qry_pos', 'qry_end', 'alignment_source').rows()
+
+
+def test_map_and_extend_repeat(tmp_path):
+    """A repeat at the edge of a record keeps unaligned sequence from mapping until the record is extended through it.
+
+    The left record stops before a consensus copy of a repeat element that follows it in the reference (40 diverged
+    copies elsewhere). The unaligned sequence is the repeat copy and 200 bp of unique sequence from chr2. Most of its
+    minimizers are repetitive, so it is not mapped. Extending the left record through the repeat leaves the unique
+    sequence, which maps in the second round.
+    """
+    rng = np.random.default_rng(31)
+
+    element = _rand(rng, 300)
+    chr1 = _repeat_chrom(rng, 120_000, element, np.arange(40_000, 119_000, 1_500))
+    chr1[20_000:20_300] = list(element)
+    chr1 = ''.join(chr1)
+    chr2 = _rand(rng, 30_000)
+
+    qry = chr1[:20_300] + chr2[10_000:10_200] + chr1[30_000:40_000]
+
+    inputs = _Inputs(tmp_path, {'chr1': chr1, 'chr2': chr2}, qry)
+
+    df_none = inputs.align_table([(0, 0, 20_000), (30_000, 20_500, 10_000)])
+
+    df_mapped, df_merge, df_seg = map_and_extend(
+        df_none, pl.DataFrame([], schema=MERGE_TABLE_SCHEMA), inputs.ref_fa, inputs.qry_fa, inputs.df_qry_fai,
+        align_seed=inputs.seed(), min_mapq=MIN_MAPQ,
+    )
+
+    # Round 1: mostly repeat. Round 2: the unique sequence left after extending through the repeat.
+    assert df_seg.select('round', 'qry_pos', 'qry_end', 'status').rows() == [
+        (1, 20_000, 20_500, 'SKIP_REP'),
+        (2, 20_300, 20_500, 'MAPPED'),
+    ]
+
+    # The left record is extended through the repeat, the right record is not. The mapped record has no unaligned
+    # sequence next to it.
+    assert sorted(df_merge['status'].to_list()) == ['EXTENDED', 'SHORT']
+
+    assert _rows(df_mapped) == [
+        ('chr1', 0, 20_300, 0, 20_300, const.ALIGNMENT_SOURCE_EXTEND),
+        ('chr2', 10_000, 10_200, 20_300, 20_500, const.ALIGNMENT_SOURCE_UNALIGNED),
+        ('chr1', 30_000, 40_000, 20_500, 30_500, const.ALIGNMENT_SOURCE_ALIGNER),
+    ]
+
+    check_matched_bases(df_mapped, inputs.ref_fa, inputs.qry_fa)
+
+
+def test_map_before_extend(tmp_path):
+    """Unaligned sequence is mapped before records next to it are extended into a paralog of it.
+
+    The unaligned sequence is 1 kbp of unique chr2 sequence. The reference between the two records on chr1 is a copy of
+    it with 10% SNVs, which both records extend into without mapping. Mapping first places it on chr2 and leaves no
+    unaligned sequence to extend into.
+    """
+    rng = np.random.default_rng(32)
+
+    chr2 = _rand(rng, 30_000)
+    uniq = chr2[10_000:11_000]
+    chr1 = _rand(rng, 40_000)
+    chr1 = chr1[:20_000] + _mutate(uniq, rng, 0.1) + chr1[21_000:]
+
+    qry = chr1[:20_000] + uniq + chr1[21_000:31_000]
+
+    inputs = _Inputs(tmp_path, {'chr1': chr1, 'chr2': chr2}, qry)
+
+    df_none = inputs.align_table([(0, 0, 20_000), (21_000, 21_000, 10_000)])
+
+    df_merge = pl.DataFrame([], schema=MERGE_TABLE_SCHEMA)
+
+    # Extension without mapping aligns the unaligned sequence to the paralog
+    _, df_merge_ext = extend_alignments(df_none, df_merge, inputs.ref_fa, inputs.qry_fa, inputs.df_qry_fai)
+    assert df_merge_ext['status'].to_list() == ['EXTENDED', 'EXTENDED']
+
+    # Mapping first
+    df_mapped, df_merge_mapped, df_seg = map_and_extend(
+        df_none, df_merge, inputs.ref_fa, inputs.qry_fa, inputs.df_qry_fai, align_seed=inputs.seed(),
+        min_mapq=MIN_MAPQ,
+    )
+
+    assert df_seg.select('round', 'qry_pos', 'qry_end', 'status').rows() == [(1, 20_000, 21_000, 'MAPPED')]
+    assert df_merge_mapped.height == 0
+
+    assert _rows(df_mapped) == [
+        ('chr1', 0, 20_000, 0, 20_000, const.ALIGNMENT_SOURCE_ALIGNER),
+        ('chr2', 10_000, 11_000, 20_000, 21_000, const.ALIGNMENT_SOURCE_UNALIGNED),
+        ('chr1', 21_000, 31_000, 21_000, 31_000, const.ALIGNMENT_SOURCE_ALIGNER),
+    ]
+
+    check_matched_bases(df_mapped, inputs.ref_fa, inputs.qry_fa)

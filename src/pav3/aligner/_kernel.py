@@ -25,6 +25,7 @@ __all__ = [
     'MODE_GLOBAL',
     'MODE_QGLOBAL',
     'MODE_LOCAL',
+    'MODE_EXTEND',
     'CODE_DIAG',
     'row_offset',
     'fill',
@@ -43,6 +44,9 @@ MODE_QGLOBAL: int = 1
 
 MODE_LOCAL: int = 2
 """Both ends free on both sequences (Smith-Waterman)."""
+
+MODE_EXTEND: int = 3
+"""Both sequences start at the first base, and the alignment ends at the best-scoring cell (extension)."""
 
 CODE_DIAG: int = 0
 """Traceback code for H from the diagonal (match or mismatch). E_p is ``1 + p``, F_p is ``1 + k + p``, and the start
@@ -87,6 +91,7 @@ def fill(
         tb: np.ndarray,
         h_bits: int,
         store_tb: bool,
+        xdrop: float = np.inf,
 ) -> tuple[float, int, int]:
     """Fill the DP matrix.
 
@@ -96,12 +101,14 @@ def fill(
     :param score_mismatch: Mismatch score (non-positive).
     :param gap_open: Gap open score for each piece (non-positive).
     :param gap_extend: Gap extend score for each piece (non-positive).
-    :param mode: Alignment mode (``MODE_GLOBAL``, ``MODE_QGLOBAL``, or ``MODE_LOCAL``).
+    :param mode: Alignment mode (``MODE_GLOBAL``, ``MODE_QGLOBAL``, ``MODE_LOCAL``, or ``MODE_EXTEND``).
     :param lo: Lowest diagonal (``j - i``) in the band.
     :param hi: Highest diagonal (``j - i``) in the band.
     :param tb: Traceback matrix (``n + 1`` rows, ``W`` columns), written if ``store_tb``.
     :param h_bits: Number of low bits in each traceback cell holding the H source code.
     :param store_tb: Write the traceback matrix. If False, ``tb`` is ignored and the fill uses linear memory.
+    :param xdrop: ``MODE_EXTEND`` only: stop after a row whose best score is more than this value below the best score
+        so far (X-drop). Rows after it are not filled (or written to ``tb``), and the best cell is in the filled rows.
 
     :returns: A tuple of the best score, the query end (row), and the reference end (column).
     """
@@ -120,13 +127,16 @@ def fill(
     f_cur = np.full((k, m + 2), _NEG_INF)
     e = np.empty(k)
 
-    best_score = _NEG_INF
+    best_score = 0.0 if mode == MODE_EXTEND else _NEG_INF  # Extension may be empty (score 0 at (0, 0))
     best_i = 0
     best_j = 0
 
     for i in range(n + 1):
         j_lo = max(0, i + lo)
         j_hi = min(m, i + hi)
+
+        if j_lo > j_hi:
+            break  # Extensions only: the band is past the end of the reference in this row and all later rows
 
         off = row_offset(i, lo, m, w) if store_tb else 0
 
@@ -138,6 +148,8 @@ def fill(
 
             for p in range(k):
                 f_cur[p, j_lo - 1] = _NEG_INF
+
+        row_best = _NEG_INF
 
         for j in range(j_lo, j_hi + 1):
             ext_bits = 0
@@ -200,10 +212,13 @@ def fill(
             if store_tb:
                 tb[i, j - off] = code | (ext_bits << h_bits)
 
-            if mode == MODE_LOCAL and best > best_score:
+            if (mode == MODE_LOCAL or mode == MODE_EXTEND) and best > best_score:
                 best_score = best
                 best_i = i
                 best_j = j
+
+            if best > row_best:
+                row_best = best
 
         # Cells right of the band read by the next row must not hold stale values
         h_cur[j_hi + 1] = _NEG_INF
@@ -226,6 +241,9 @@ def fill(
 
         h_prev, h_cur = h_cur, h_prev
         f_prev, f_cur = f_cur, f_prev
+
+        if mode == MODE_EXTEND and row_best < best_score - xdrop:
+            break
 
     return best_score, best_i, best_j
 

@@ -41,6 +41,7 @@ __all__ = [
     'REMAP_MAP_OPT',
     'UNALIGNED_SEGMENT_SCHEMA',
     'REMAP_STATUS_SCHEMA',
+    'UNALIGNED_STATUS_SCHEMA',
     'INS_LINK_SCHEMA',
     'ins_link_exprs',
     'get_remap_seed',
@@ -105,6 +106,12 @@ REMAP_STATUS_SCHEMA: dict[str, pl.DataType] = {
   primary alignments below the minimum MAPQ, see :func:`map_unaligned`).
 * n_record: Primary and supplementary alignments (records added for unaligned segments).
 """
+
+UNALIGNED_STATUS_SCHEMA: dict[str, pl.DataType] = (
+    UNALIGNED_SEGMENT_SCHEMA | {col: dtype for col, dtype in REMAP_STATUS_SCHEMA.items() if col != 'seq_index'}
+)
+"""Mapping status of unaligned segments (:func:`map_unaligned`): :const:`UNALIGNED_SEGMENT_SCHEMA` and the
+:const:`REMAP_STATUS_SCHEMA` fields except "seq_index"."""
 
 SITE_ALT_QRY_PROP: float = 0.9
 """An alternative alignment replacing a primary or supplementary alignment near a site must cover at least this
@@ -384,8 +391,14 @@ def map_unaligned(
         min_len: int = const.DEFAULT_REMAP_MIN_LEN,
         max_len: int = const.DEFAULT_REMAP_MAX_LEN,
         max_rep_prop: float = const.DEFAULT_REMAP_MAX_REP_PROP,
+        segments: Optional[pl.DataFrame] = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Map unaligned query sequence between alignment records and add the alignments to the untrimmed table.
+
+    This is part of the second alignment finishing pass (:mod:`pav3.align.merge`): unaligned sequence is mapped before
+    records are extended into what remains (:func:`pav3.align.merge.map_and_extend`), so sequence with a confident
+    placement elsewhere in the reference is not aligned to a paralog next to a neighboring record. Mapped records are
+    then merged into colinear neighboring records (:func:`pav3.align.merge.merge_remapped`).
 
     Unaligned segments are query bases outside every record of the untrimmed table (:func:`get_unaligned_segments`).
     New records are added untrimmed. They cannot overlap records already in the table or records from other segments on
@@ -413,13 +426,16 @@ def map_unaligned(
     :param min_len: Minimum length of unaligned segments.
     :param max_len: Do not map segments longer than this.
     :param max_rep_prop: Do not map segments if this proportion of minimizers or more is repetitive.
+    :param segments: Segments to map (:const:`UNALIGNED_SEGMENT_SCHEMA`), a subset of the unaligned segments of
+        ``df_none`` (:func:`get_unaligned_segments`, e.g. segments not mapped before). If None, all unaligned segments
+        are mapped.
 
-    :returns: A tuple of the untrimmed table with the new records and a table of segments
-        (:const:`UNALIGNED_SEGMENT_SCHEMA` and the :const:`REMAP_STATUS_SCHEMA` columns except "seq_index").
+    :returns: A tuple of the untrimmed table with the new records and a table of mapped segments
+        (:const:`UNALIGNED_STATUS_SCHEMA`).
     """
     score_model = get_score_model(score_model)
 
-    df_seg = get_unaligned_segments(df_none, min_len=min_len)
+    df_seg = get_unaligned_segments(df_none, min_len=min_len) if segments is None else segments
 
     # Map
     with pysam.FastaFile(str(qry_fa_filename)) as qry_fa:

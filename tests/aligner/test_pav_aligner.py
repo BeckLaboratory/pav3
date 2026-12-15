@@ -62,7 +62,7 @@ def _brute_force_score(qry: str, ref: str, score_model: AffineScoreModel, mode: 
     if mode == AlignMode.QGLOBAL:
         return float(h[n].max())
 
-    return float(h.max())
+    return float(h.max())  # LOCAL, or EXTEND (alignments start only at (0, 0), and h[0, 0] = 0 is an empty extension)
 
 
 def _random_pair(rng: np.random.Generator, n: int, m: int, related: bool) -> tuple[str, str]:
@@ -135,6 +135,9 @@ def _check_ops(result, qry: str, ref: str) -> None:
     if result.mode == AlignMode.QGLOBAL:
         assert (result.qry_pos, result.qry_end) == (0, len(qry))
 
+    if result.mode == AlignMode.EXTEND:
+        assert (result.qry_pos, result.pos) == (0, 0)
+
 
 @pytest.mark.parametrize('model_name', list(SCORE_MODELS.keys()))
 @pytest.mark.parametrize('mode', list(AlignMode))
@@ -161,11 +164,15 @@ def test_optimal_score_matches_brute_force(model_name, mode):
         _check_ops(result, qry, ref)
 
 
+@pytest.mark.parametrize('mode', ['global', 'extend'])
 @pytest.mark.parametrize('model_name', list(SCORE_MODELS.keys()))
-def test_band(model_name):
-    """A banded alignment never beats the full alignment and equals it when the band is wide enough."""
+def test_band(model_name, mode):
+    """A banded alignment never beats the full alignment and equals it when the band is wide enough.
+
+    Extensions stay within ``band`` diagonals of the diagonal through their start.
+    """
     score_model = SCORE_MODELS[model_name]
-    aligner = PAVAligner(score_model)
+    aligner = PAVAligner(score_model, mode=mode)
     rng = np.random.default_rng(7)
 
     for _ in range(40):
@@ -177,6 +184,13 @@ def test_band(model_name):
             assert banded.score <= full.score + 1e-9
             assert score_model.score_op_arr(banded.op_arr) == pytest.approx(banded.score)
             _check_ops(banded, qry, ref)
+
+            if mode == 'extend':
+                diag = np.cumsum(
+                    np.where(banded.op_arr[:, 0] == op.D, banded.op_arr[:, 1], 0)
+                    - np.where(banded.op_arr[:, 0] == op.I, banded.op_arr[:, 1], 0)
+                )
+                assert np.all(np.abs(diag) <= band)
 
         wide = aligner(qry, ref, band=len(qry) + len(ref))
         assert wide.score == pytest.approx(full.score)
@@ -251,10 +265,109 @@ def test_from_params():
     assert PAVAligner.from_params().score_model == get_score_model()
 
 
+def test_extend_is_global_prefix():
+    """An extension starts at both sequence starts, and its operations are the global alignment of the prefixes."""
+    aligner = PAVAligner()
+    rng = np.random.default_rng(11)
+
+    for _ in range(40):
+        qry, ref = _random_pair(rng, 0, int(rng.integers(20, 80)), related=True)
+        qry += ''.join(rng.choice(list('ACGT'), 30))  # Unrelated sequence after the extension
+        ref += ''.join(rng.choice(list('ACGT'), 30))
+
+        result = aligner(qry, ref, mode='extend')
+        _check_ops(result, qry, ref)
+
+        assert result.score >= 0.0
+
+        if not result.is_empty:
+            assert result.op_arr[-1, 0] == op.EQ
+
+            prefix = aligner(qry[:result.qry_end], ref[:result.end])
+            assert prefix.score == pytest.approx(result.score)
+            assert np.array_equal(prefix.op_arr, result.op_arr)
+
+
+@pytest.mark.parametrize('xdrop', [None, 10.0])
+def test_extend_past_reference_end(xdrop):
+    """An extension whose band passes the end of the reference stops filling there."""
+    aligner = PAVAligner(mode='extend', band=2)
+
+    result = aligner('A' * 400, 'A' * 20, xdrop=xdrop)
+
+    assert (result.qry_end, result.end) == (20, 20)
+    assert result.op_arr.tolist() == [[op.EQ, 20]]
+    assert aligner.score('A' * 400, 'A' * 20, xdrop=xdrop) == pytest.approx(result.score)
+
+
+def test_max_extend_len():
+    """The longest extension fits in the traceback matrix, and one more query base does not."""
+    aligner = PAVAligner(mode='extend', band=2, max_cells=1_000)
+    n = aligner.max_extend_len()
+
+    assert n == 1_000 // 5 - 1
+
+    aligner('A' * n, 'A' * (n + 2))
+
+    with pytest.raises(AlignSizeError):
+        aligner('A' * (n + 1), 'A' * (n + 3))
+
+    with pytest.raises(ValueError):
+        PAVAligner(mode='extend').max_extend_len()
+
+
+def test_extend_stops_at_best_score():
+    """An extension ends at the last base of the matching sequence, and an extension without a match is empty."""
+    aligner = PAVAligner(mode='extend')
+    match = 'ACGTTGCAAGGCTTACCGATGACTTGACCGTAGC'
+
+    result = aligner(match + 'A' * 40, match + 'C' * 40)
+    assert result.op_arr.tolist() == [[op.EQ, len(match)]]
+    assert (result.qry_end, result.end) == (len(match), len(match))
+
+    result = aligner('AAAAAA', 'CCCCCC')
+    assert result.is_empty
+    assert result.score == 0.0
+    assert (result.qry_end, result.end) == (0, 0)
+
+    # A deletion inside the extension
+    result = aligner(match[:15] + match[20:], match)
+    assert result.op_arr.tolist() == [[op.EQ, 15], [op.D, 5], [op.EQ, len(match) - 20]]
+
+
+def test_extend_xdrop():
+    """The X-drop stops an extension past a long unrelated region it would otherwise align through."""
+    aligner = PAVAligner(mode='extend')
+    rng = np.random.default_rng(17)
+    bases = list('ACGT')
+
+    left = ''.join(rng.choice(bases, 60))
+    right = ''.join(rng.choice(bases, 200))
+    qry = left + ''.join(rng.choice(bases, 30)) + right
+    ref = left + ''.join(rng.choice(bases, 30)) + right
+
+    full = aligner(qry, ref)
+    assert full.qry_end == len(qry)  # Aligns through the unrelated region
+
+    stopped = aligner(qry, ref, xdrop=20)
+    assert stopped.qry_end <= 60 + 30
+    assert stopped.score < full.score
+    _check_ops(stopped, qry, ref)
+
+    assert aligner(qry, ref, xdrop=1e6).score == pytest.approx(full.score)
+    assert aligner.score(qry, ref, xdrop=20) == pytest.approx(stopped.score)
+
+
 def test_parameter_errors():
     """Invalid parameters are rejected."""
     with pytest.raises(ValueError):
         PAVAligner(mode='qglobal', band=5)
+
+    with pytest.raises(ValueError):
+        PAVAligner()('ACGT', 'ACGT', xdrop=10)
+
+    with pytest.raises(ValueError):
+        PAVAligner(mode='extend')('ACGT', 'ACGT', xdrop=-1)
 
     with pytest.raises(ValueError):
         PAVAligner()('ACGT', 'ACGT', mode='local', band=2)

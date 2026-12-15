@@ -48,11 +48,18 @@ class AlignMode(StrEnum):
     LOCAL = 'local'
     """Both ends free on both sequences (Smith-Waterman). Finds the best partial match."""
 
+    EXTEND = 'extend'
+    """Both sequences start at their first base, and the alignment ends where it scores best (free end on both
+    sequences). Extends an alignment from a fixed anchor, e.g. past the end of an alignment record."""
+
+
+_BANDED_MODES: frozenset[AlignMode] = frozenset({AlignMode.GLOBAL, AlignMode.EXTEND})
 
 _MODE_CODE: dict[AlignMode, int] = {
     AlignMode.GLOBAL: _kernel.MODE_GLOBAL,
     AlignMode.QGLOBAL: _kernel.MODE_QGLOBAL,
     AlignMode.LOCAL: _kernel.MODE_LOCAL,
+    AlignMode.EXTEND: _kernel.MODE_EXTEND,
 }
 
 
@@ -194,13 +201,15 @@ class PAVAligner:
     the alignment, which places insertions and deletions at their leftmost position.
 
     Memory is one traceback cell per DP cell, one byte for one or two gap pieces (two bytes for up to six). Use
-    ``band`` to limit global alignments to diagonals near the one connecting the two sequence ends.
+    ``band`` to limit global alignments to diagonals near the one connecting the two sequence ends, and extensions to
+    diagonals near the one through the start of both sequences.
 
     :param score_model: Score model, a score model parameter string, or None for the default PAV score model. Must
         be an affine score model.
     :param mode: Default alignment mode.
-    :param band: Default band width for global alignments (diagonals allowed beyond those between the start and end
-        diagonals), or None to fill the full matrix. Only global alignments may be banded.
+    :param band: Default band width, or None to fill the full matrix. For global alignments, the diagonals allowed
+        beyond those between the start and end diagonals; for extensions, the diagonals allowed on either side of the
+        start diagonal. Only global alignments and extensions may be banded.
     :param max_cells: Maximum number of traceback cells for one alignment.
 
     :raises TypeError: If the score model is not an affine score model.
@@ -290,6 +299,21 @@ class PAVAligner:
             **kwargs,
         )
 
+    def max_extend_len(self) -> int:
+        """Get the longest query an extension with this aligner's band can align, for any reference length.
+
+        :returns: Maximum query length: the number of traceback rows of the widest banded row that fit in ``max_cells``,
+            less the first row.
+
+        :raises ValueError: If the aligner has no band (an unbanded extension is limited by the reference length).
+        """
+        if self.band is None:
+            raise ValueError('Extensions without a band have no maximum query length independent of the reference')
+
+        _, _, w = _band_layout(self.max_cells, self.max_cells, AlignMode.EXTEND, self.band)
+
+        return max(1, self.max_cells // w - 1)
+
     def __call__(
             self,
             qry_seq: str | bytes | np.ndarray,
@@ -297,6 +321,7 @@ class PAVAligner:
             *,
             mode: Optional[AlignMode | str] = None,
             band: Optional[int] = None,
+            xdrop: Optional[float] = None,
     ) -> AlignResult:
         """Align a query sequence to a reference sequence.
 
@@ -304,14 +329,18 @@ class PAVAligner:
             alignment before calling).
         :param ref_seq: Reference sequence.
         :param mode: Alignment mode, or None for the aligner's default.
-        :param band: Band width (global alignments only), or None for the aligner's default.
+        :param band: Band width (global alignments and extensions only), or None for the aligner's default.
+        :param xdrop: Extensions only: stop extending after a query base where every alignment scores more than this
+            value below the best score so far (X-drop), or None to fill the whole matrix. The alignment ends at the
+            best-scoring cell before the stop, so this only limits work spent past the end of an extension.
 
-        :returns: Alignment.
+        :returns: Alignment. An extension with no positive score is empty (no operations).
 
         :raises AlignSizeError: If the alignment requires more than ``max_cells`` traceback cells.
         """
         mode = self.mode if mode is None else AlignMode(mode)
         band = self.band if band is None else _check_band(band, mode)
+        xdrop = _check_xdrop(xdrop, mode)
 
         qry = _encode_seq(qry_seq)
         ref = _encode_seq(ref_seq)
@@ -330,7 +359,7 @@ class PAVAligner:
 
         score, end_i, end_j = _kernel.fill(
             qry, ref, self._score_match, self._score_mismatch, self._gap_open, self._gap_extend,
-            _MODE_CODE[mode], lo, hi, tb, self._h_bits, True
+            _MODE_CODE[mode], lo, hi, tb, self._h_bits, True, xdrop
         )
 
         op_arr, start_i, start_j = _kernel.traceback(
@@ -356,6 +385,7 @@ class PAVAligner:
             *,
             mode: Optional[AlignMode | str] = None,
             band: Optional[int] = None,
+            xdrop: Optional[float] = None,
     ) -> float:
         """Get the score of the best alignment without computing the alignment.
 
@@ -364,12 +394,14 @@ class PAVAligner:
         :param qry_seq: Query sequence in the orientation it aligns to the reference.
         :param ref_seq: Reference sequence.
         :param mode: Alignment mode, or None for the aligner's default.
-        :param band: Band width (global alignments only), or None for the aligner's default.
+        :param band: Band width (global alignments and extensions only), or None for the aligner's default.
+        :param xdrop: X-drop for extensions (see :meth:`__call__`), or None.
 
         :returns: Alignment score.
         """
         mode = self.mode if mode is None else AlignMode(mode)
         band = self.band if band is None else _check_band(band, mode)
+        xdrop = _check_xdrop(xdrop, mode)
 
         qry = _encode_seq(qry_seq)
         ref = _encode_seq(ref_seq)
@@ -378,7 +410,7 @@ class PAVAligner:
 
         score, _, _ = _kernel.fill(
             qry, ref, self._score_match, self._score_mismatch, self._gap_open, self._gap_extend,
-            _MODE_CODE[mode], lo, hi, np.empty((1, 1), dtype=self._tb_dtype), self._h_bits, False
+            _MODE_CODE[mode], lo, hi, np.empty((1, 1), dtype=self._tb_dtype), self._h_bits, False, xdrop
         )
 
         return float(score)
@@ -396,7 +428,7 @@ def _check_band(band: Optional[int], mode: AlignMode) -> Optional[int]:
 
     :returns: Band width as an integer or None.
 
-    :raises ValueError: If the band is negative or the mode is not global.
+    :raises ValueError: If the band is negative or the mode is not global or extension.
     """
     if band is None:
         return None
@@ -406,10 +438,34 @@ def _check_band(band: Optional[int], mode: AlignMode) -> Optional[int]:
     if band < 0:
         raise ValueError(f'Band width must not be negative: {band}')
 
-    if mode != AlignMode.GLOBAL:
-        raise ValueError(f'Only global alignments may be banded: mode={mode.value}')
+    if mode not in _BANDED_MODES:
+        raise ValueError(f'Only global alignments and extensions may be banded: mode={mode.value}')
 
     return band
+
+
+def _check_xdrop(xdrop: Optional[float], mode: AlignMode) -> float:
+    """Check an X-drop value.
+
+    :param xdrop: X-drop or None.
+    :param mode: Alignment mode.
+
+    :returns: X-drop as a float (infinite if None).
+
+    :raises ValueError: If the X-drop is negative or given for a mode other than extension.
+    """
+    if xdrop is None:
+        return float(np.inf)
+
+    xdrop = float(xdrop)
+
+    if not xdrop >= 0.0:
+        raise ValueError(f'X-drop must not be negative: {xdrop}')
+
+    if mode != AlignMode.EXTEND:
+        raise ValueError(f'Only extensions use an X-drop: mode={mode.value}')
+
+    return xdrop
 
 
 def _band_layout(n: int, m: int, mode: AlignMode, band: Optional[int]) -> tuple[int, int, int]:
@@ -424,12 +480,14 @@ def _band_layout(n: int, m: int, mode: AlignMode, band: Optional[int]) -> tuple[
     """
     if band is None:
         lo, hi = -n, m
-    else:
-        if mode != AlignMode.GLOBAL:
-            raise ValueError(f'Only global alignments may be banded: mode={mode.value}')
-
+    elif mode == AlignMode.GLOBAL:
         lo = max(-n, min(0, m - n) - band)
         hi = min(m, max(0, m - n) + band)
+    elif mode == AlignMode.EXTEND:
+        lo = max(-n, -band)
+        hi = min(m, band)
+    else:
+        raise ValueError(f'Only global alignments and extensions may be banded: mode={mode.value}')
 
     return lo, hi, min(m + 1, hi - lo + 1)
 

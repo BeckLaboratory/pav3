@@ -52,7 +52,7 @@ https://common-changelog.org/
   segments of large variants). `align_tables` now loads the minimap2 index (about 10 GB for a human reference).
   Segments are mapped with the rule's threads (4 in the default profile).
 - Alignment tables have a new `alignment_source` column: 0 for aligner records, 1 for merged records, 2 for mapped
-  unaligned sequence, and 3 for remapped insertions.
+  unaligned sequence, 3 for remapped insertions, and 4 for extended records.
 - Colinear alignment records fragmented by the aligner are merged into one record before trimming (new parameter
   `align_merge`, on by default). The gap between adjacent records is re-aligned with the alignment score model, and
   records are merged unless the gap alignment fails a minimap2-style Z-drop test (unrelated or inverted sequence),
@@ -77,6 +77,30 @@ https://common-changelog.org/
   (merged or mapped records, which may not be in `align_premerge.parquet`). First-pass merged records merged again
   point to the record they are now part of (`align_index`), and so do first-pass junctions the second pass joined
   through a mapped record (keeping their first-pass status, e.g. `ZDROP`).
+- Alignment finishing: the alignment merging passes (`align_merge`, and with `align_remap`, mapping unaligned
+  sequence and merging mapped records) are now called alignment finishing (first and second pass) in documentation,
+  parameter descriptions, and log messages. Parameters, output files, and columns keep their names.
+- Alignment finishing extends records into adjacent unaligned query sequence that does not map (new parameter
+  `align_extend`, on by default). Aligners may stop a record short of a high-copy repeat (e.g. a mobile element) at its
+  edge, which then stays unaligned: mapping skips repetitive sequence or drops arbitrary placements. Unaligned sequence
+  is mapped first (`align_remap`), so sequence with a confident placement elsewhere is not aligned to a paralog next to
+  a record. Each unfiltered record bordering unaligned sequence of at least `remap_min_len` bases, including mapped
+  records, is then cut back by `align_merge_flank` bases and aligned from the cut into the unaligned sequence and the
+  adjacent reference by a banded extension alignment (new `AlignMode.EXTEND` in `pav3.aligner`, which ends at its
+  highest score and stops early by an X-drop). Extensions stop before unknown bases (`N`) in the query or reference. The
+  extension is truncated where the Z-drop test fails (`align_merge_zdrop`) or before an adjacent insertion and deletion
+  both at least 50 bp (rejected as complex in merging), and kept if it adds at least `remap_min_len` query bases. Both
+  records bordering the unaligned sequence are extended independently and may align the same query bases, which query
+  trimming resolves. Extended records replace the records they extend (`alignment_source` 4, new alignment indexes,
+  re-scored and tested by the low-confidence alignment model). If the low-confidence alignment model flags an extended
+  record, the record is not extended. Each attempted extension is a row in `align_merge.parquet` (`merge_pass` 2, one of
+  `index_l` or `index_r`, status `EXTENDED`, `SHORT`, `LCALIGN`, or `NO_CUT`), and extensions are in
+  `align_merge_filled_loci.parquet` (the flanking record on the other side is null). Merge table rows of an extended
+  record point to it (`align_index`). Sequence an extension leaves unaligned (e.g. the rest of sequence that was not
+  mapped because of the repeat) is mapped again, and records mapped from it are extended, until no unaligned sequence
+  changes (`pav3.align.merge.map_and_extend()`, which runs both; the log reports mapping by round). Unchanged sequence
+  is not mapped again. The second merge pass merges extended records as well as mapped records into colinear neighboring
+  records, including records extended through the same unaligned sequence.
 - **Breaking:** Duplication subtypes (`varsubtype`) are the ID of the duplication's VCF ALT allele: `DUP`
   (dispersed), `DUP:TANDEM`, `DUP:INV` (dispersed and inverted, on the same reference sequence), or `DUP:TANDEM:INV`.
   Tandem is decided for each duplicated region where it is found: the `dup` struct has a new `is_tandem` field, True

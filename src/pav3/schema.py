@@ -44,8 +44,10 @@ ALIGN: dict[str, PolarsDataType] = {
 (:const:`pav3.const.ALIGNMENT_SOURCE_ALIGNER`) for records from the aligner, 1
 (:const:`pav3.const.ALIGNMENT_SOURCE_MERGE`) for records merging aligner records across a gap
 (:mod:`pav3.align.merge`), 2 (:const:`pav3.const.ALIGNMENT_SOURCE_UNALIGNED`) for unaligned query sequence between
-records mapped by PAV, and 3 (:const:`pav3.const.ALIGNMENT_SOURCE_INS`) for inserted sequence mapped by PAV (remapped
-insertion tables only, :mod:`pav3.align.remap`).
+records mapped by PAV, 3 (:const:`pav3.const.ALIGNMENT_SOURCE_INS`) for inserted sequence mapped by PAV (remapped
+insertion tables only, :mod:`pav3.align.remap`), and 4 (:const:`pav3.const.ALIGNMENT_SOURCE_EXTEND`) for records
+extended into adjacent unaligned query sequence (:mod:`pav3.align.merge`). Merging and extension are alignment
+finishing.
 """
 
 VARIANT: dict[str, PolarsDataType] = {
