@@ -797,8 +797,9 @@ def rotate_map() -> Iterator[float]:
     """Generate intervals in the range 0.0-1.0.
 
     This function aims to accomplish two goals:
+
     1) Iterate through a colormap in a way such that haplotype "n" always has the same color
-        independent of the number of haplotypes in the callset.
+       independent of the number of haplotypes in the callset.
     2) Separate colors as much as possible.
 
     The naive solution is to iterate through the colormap linearly in steps of 1/n, but this does

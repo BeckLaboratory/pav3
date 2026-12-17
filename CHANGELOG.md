@@ -22,9 +22,10 @@ https://common-changelog.org/
 
 -->
 
-## Unreleased
+## 3.1.0 - 2026-12-17
 
 ### Changed
+- Updated to agglovar release 1.1.0.
 - Alignment match ("M") operations are expanded to "=" and "X" by comparing bases as minimap2 `--eqx` does
   (`pav3.seq.NT4`, moved from `pav3.aligner._seed_kernel`): A, C, G, and T (U is T) match themselves in either case,
   and all other characters (N and IUPAC codes) are one class that matches itself. Before, different non-ACGT characters
