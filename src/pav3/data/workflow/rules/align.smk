@@ -1,5 +1,9 @@
 """Align query sequences and create tables of alignment records.
 
+Query sequences are aligned to the reference (rule "align_map"), or existing alignments are imported (alignment
+importing, rule "align_import", "align_{hap}" columns of the assembly table). Both write the same bgzipped SAM file
+(SEQ and QUAL removed), which "align_tables" reads.
+
 Query sequences are aligned to the reference and pulled into a table of alignment records with schema
 `pav3.schema.ALIGN`. Alignment trimming is applied to resolve redundantly-aligned query sequences (i.e. same bases
 of a query sequence in more than one alignment record), then trimmed again to eliminate reference redundancy (i.e.
@@ -8,7 +12,6 @@ multiple alignment records covering the same reference bases). Variant discovery
 """
 
 
-import Bio.bgzf
 import gzip
 import os
 
@@ -79,6 +82,59 @@ def align_remap_files(
     }
 
 
+def align_tables_sam(
+        wildcards: dict[str, str]
+) -> str:
+    """
+    Get the alignment file read by "align_tables": imported alignments ("align_import") or alignments made by PAV
+    ("align_map").
+
+    Args:
+        wildcards: Rule wildcards.
+
+    Returns:
+        Alignment file (bgzipped SAM).
+    """
+    if pav3.pipeline.get_align_import_path(wildcards.asm_name, wildcards.hap, ASM_TABLE, PAV_CONFIG) is not None:
+        return 'temp/{asm_name}/align/align_import_{hap}.sam.gz'
+
+    return 'temp/{asm_name}/align/align_map_{hap}.sam.gz'
+
+
+def align_import_input(
+        wildcards: dict[str, str]
+) -> dict[str, str]:
+    """
+    Get input files for importing alignments.
+
+    The alignment file is an input, so a changed alignment file re-runs the import and the rules after it. The
+    reference information table (checksums) is needed unless checksums are skipped for SAM or BAM
+    ("align_import_skip_checksum"; CRAM is always checked).
+
+    Args:
+        wildcards: Rule wildcards.
+
+    Returns:
+        A dict of input files.
+    """
+    align_path = pav3.pipeline.get_align_import_path(wildcards.asm_name, wildcards.hap, ASM_TABLE, PAV_CONFIG)
+
+    if align_path is None:
+        raise ValueError(
+            f'No alignment file to import for {wildcards.asm_name} haplotype {wildcards.hap} ("align_{wildcards.hap}" '
+            f'column of the assembly table, see "align_import")'
+        )
+
+    input_dict = {'align': align_path}
+
+    skip_checksum = pav3.params.PavParams(wildcards.asm_name, PAV_CONFIG, ASM_TABLE).align_import_skip_checksum
+
+    if not skip_checksum or pav3.io.detect_align_format(align_path) == 'cram':
+        input_dict['ref_info'] = 'data/ref/ref_info.parquet'
+
+    return input_dict
+
+
 #
 # Rules
 #
@@ -116,7 +172,7 @@ rule align_depth:
 rule align_tables:
     input:
         unpack(align_remap_files),
-        sam='temp/{asm_name}/align/trim-none/align_qry_{hap}.sam.gz',
+        sam=align_tables_sam,
         ref_fofn='data/ref/ref.fofn',
         qry_fofn='data/query/{asm_name}/query_{hap}.fofn'
     output:
@@ -161,6 +217,7 @@ rule align_tables:
                 score_model=score_model,
                 lc_model=lc_model,
                 ref_fa_filename=ref_fa_filename,
+                qry_fa_filename=qry_fa_filename,
             )
 
             check_bases(df_none, 'before trimming')
@@ -341,14 +398,10 @@ rule align_tables:
 
             df_qryref.write_parquet(output.pq_qryref)
 
-            # Write SAM headers
-            with gzip.open(input.sam, 'rt') as in_file:
-                with gzip.open(output.align_head, 'wt') as out_file:
-
-                    line = next(in_file)
-
-                    while True:
-
+            # Write SAM headers (header lines before the first record, blank lines skipped)
+            with gzip.open(input.sam, 'rt', encoding='utf-8') as in_file:
+                with gzip.open(output.align_head, 'wt', encoding='utf-8') as out_file:
+                    for line in in_file:
                         if not line.strip():
                             continue
 
@@ -357,11 +410,56 @@ rule align_tables:
 
                         out_file.write(line)
 
-                        try:
-                            line = next(in_file)
-                        except StopIteration:
-                            break
 
+
+# Import existing alignments (alignment importing). Alignments are checked against the reference and the assembly
+# (pav3.align.external) and written in the same form as "align_map" output.
+rule align_import:
+    input:
+        unpack(align_import_input),
+        ref_fofn='data/ref/ref.fofn',
+        qry_fofn='data/query/{asm_name}/query_{hap}.fofn'
+    output:
+        sam=temp('temp/{asm_name}/align/align_import_{hap}.sam.gz')
+    threads: 1
+    run:
+        with pav3.workflow.perf.perf_log(rule, wildcards, PAV_CONFIG, ASM_TABLE):
+            pav_params = pav3.params.PavParams(wildcards.asm_name, PAV_CONFIG, ASM_TABLE)
+
+            ref_fa, ref_fai = [str(path) for path in pav3.pipeline.expand_fofn(input.ref_fofn)[:2]]
+            qry_fa, qry_fai = [str(path) for path in pav3.pipeline.expand_fofn(input.qry_fofn)[:2]]
+
+            print(f'Importing alignments ({wildcards.asm_name}-{wildcards.hap}): {input.align}', flush=True)
+
+            stats = pav3.align.external.import_alignments(
+                align_path=input.align,
+                out_sam=output.sam,
+                ref_fa=ref_fa,
+                ref_fai=ref_fai,
+                qry_fa=qry_fa,
+                qry_fai=qry_fai,
+                ref_info=input.get('ref_info', None),
+                check_md5=not pav_params.align_import_skip_checksum,
+                check_seq=pav_params.align_import_check_seq,
+                threads=threads,
+            )
+
+            if stats['check_md5']:
+                md5_msg = (
+                    f'{stats["md5_checked"]:,d} of {stats["sq_ref"]:,d} header sequences in the reference checked '
+                    f'({stats["md5_missing"]:,d} without a checksum)'
+                )
+            else:
+                md5_msg = 'skipped ("align_import_skip_checksum")'
+
+            print(
+                f'Imported alignments ({wildcards.asm_name}-{wildcards.hap}): {stats["format"].upper()}, '
+                f'{stats["records"]:,d} records ({stats["unmapped"]:,d} unmapped, {stats["secondary"]:,d} secondary), '
+                f'reference checksums: {md5_msg}, '
+                f'SEQ compared to the assembly: '
+                + (f'{stats["seq_checked"]:,d} records' if pav_params.align_import_check_seq else 'no'),
+                flush=True
+            )
 
 
 # Map query to reference
@@ -371,7 +469,7 @@ rule align_map:
         qry_fofn='data/query/{asm_name}/query_{hap}.fofn',
         align_index=align_index_files
     output:
-        sam=temp('temp/{asm_name}/align/trim-none/align_qry_{hap}.sam.gz')
+        sam=temp('temp/{asm_name}/align/align_map_{hap}.sam.gz')
     threads: 4
     run:
         with pav3.workflow.perf.perf_log(rule, wildcards, PAV_CONFIG, ASM_TABLE):
@@ -401,15 +499,10 @@ rule align_map:
             if pav_params.verbose:
                 print(f'Aligning {wildcards.asm_name}-{wildcards.hap}: {align_cmd}', flush=True)
 
-            with Bio.bgzf.BgzfWriter(output.sam, 'wt') as out_file:
+            # Temporary file read once (UTF-8 text)
+            with pav3.io.BGZFWriterIO(output.sam, compresslevel=1) as out_file:
                 for line in shell(align_cmd, iterable=True):
-                    if not line.startswith('@'):
-                        line = line.split('\t')
-                        line[9] = '*'
-                        line[10] = '*'
-                        line = '\t'.join(line)
-
-                    out_file.write(line)
+                    out_file.write(pav3.align.external.strip_seq_qual(line))
                     out_file.write('\n')
 
 

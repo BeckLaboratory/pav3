@@ -1,6 +1,8 @@
 """Make variant calls from aligned contigs."""
 
+import logging
 import os
+import sys
 
 import pav3
 
@@ -8,6 +10,15 @@ global shell
 global workflow
 
 POLARS_MAX_THREADS = 4
+
+# Show warnings about the configuration and assembly table (pav3.pipeline, e.g. alignment files ignored because
+# "align_import" is "disabled"). The pav3 package logs to a NullHandler, so its warnings are not shown without a handler.
+if not any(handler.name == 'pav3_workflow' for handler in logging.getLogger('pav3.pipeline').handlers):
+    _pipeline_log_handler = logging.StreamHandler(sys.stderr)
+    _pipeline_log_handler.name = 'pav3_workflow'
+    _pipeline_log_handler.setLevel(logging.WARNING)
+    _pipeline_log_handler.setFormatter(logging.Formatter('PAV %(levelname)s: %(message)s'))
+    logging.getLogger('pav3.pipeline').addHandler(_pipeline_log_handler)
 
 os.environ['POLARS_MAX_THREADS'] = str(POLARS_MAX_THREADS)
 

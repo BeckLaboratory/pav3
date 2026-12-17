@@ -360,6 +360,7 @@ class LiftSourceAlign(LiftSource):
                 df_qry_fai,
                 ref_fa_filename=self.ref_file,
                 qry_fa_filename=self.query_file,
+                drop_secondary=False,  # Lift through secondary alignments (ALIGN filter, lower priority)
             )
         else:
             # Single scan: build the alignment table and derive query lengths (and, for subseq, sequences) at once
@@ -370,6 +371,7 @@ class LiftSourceAlign(LiftSource):
                 qry_fa_filename=self.query_file,
                 collect_qry_fai=True,
                 collect_qry_seq=not no_seq,
+                drop_secondary=False,
             )
 
         self._align_lift = AlignLift(df_align, df_qry_fai)

@@ -137,6 +137,45 @@ including other FOFNs (nesting is not recommended, but cycles are detected and b
 PAV is fastest with a single indexed FASTA file, uncompressed or bgzipped. For any other input, PAV first writes and
 indexes a FASTA file for the haplotype, which adds to the run time.
 
+### Alignment importing
+
+PAV aligns each haplotype to the reference with minimap2. To use alignments you already have instead, add an
+`align_*` column for the haplotype (e.g. `align_h1` for `hap_h1`; `ALIGN1` also matches `HAP1`):
+
+| name    | hap_h1                   | hap_h2                   | align_h1                  | align_h2                  |
+|---------|--------------------------|--------------------------|---------------------------|---------------------------|
+| sample1 | /path/to/sample1_hap1.fa | /path/to/sample1_hap2.fa | /path/to/sample1_hap1.bam | /path/to/sample1_hap2.bam |
+
+Each entry is one alignment file: SAM (uncompressed, gzip, or bgzip), BAM, or CRAM. The format is read from the file
+content, and no index (`.bai` or `.crai`) is needed. The `hap_*` entry is still required, since PAV reads sequences
+from the assembly. A CRAM file must be aligned to the reference in `pav.yaml`.
+
+The `align_import` option controls alignment importing:
+
+* `auto` (default): Import the alignment file where one is given, and align the other haplotypes with minimap2.
+* `required`: Every haplotype must have an alignment file. This prevents mixing imported alignments and PAV's own
+  alignments in one run.
+* `disabled`: Ignore alignment files and align every haplotype (PAV warns for each alignment file it ignores).
+
+When the workflow starts, PAV stops with an error if an alignment file is missing or is not SAM, BAM, or CRAM. Before
+using the alignments (rule `align_import`), PAV checks them against the reference and the assembly:
+
+* Header: For each reference sequence (`@SQ`) in the reference, the length (`LN`) must match. The checksum (`M5`)
+  must match when the header has one. CRAM headers must have checksums, and they are always checked. Set
+  `align_import_skip_checksum: true` to skip checksums for SAM and BAM (lengths are still checked).
+* Records: Every reference sequence a record is aligned to must be in the reference, every query sequence must be in
+  the assembly, and the query length of each record (including clipping) must match the assembly. PAV reports all
+  sequences that fail in one error.
+* SEQ, when present, must have the length of the query in the CIGAR string. Set `align_import_check_seq: true` to also
+  compare SEQ with the assembly (A, C, G, and T, case-insensitive; about 10 seconds for a 3 Gbp haplotype). This
+  catches alignments of another version of the assembly with the same sequence names and lengths.
+
+PAV drops secondary alignments (as it does with `--secondary=no` for its own alignments), and `M` operations are
+compared with the reference and assembly to find matches and mismatches the way minimap2 `--eqx` finds them, so
+minimap2 output without `--eqx` gives the same alignment tables. The aligner and its parameters (e.g. the minimap2
+preset) are not under PAV's control, and the `aligner` and `align_params` options do not apply to imported
+alignments.
+
 ### Per-assembly configuration
 
 The optional `config` column sets options for one assembly, overriding `pav.yaml` and PAV defaults. It holds

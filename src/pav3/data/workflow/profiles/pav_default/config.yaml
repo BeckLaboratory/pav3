@@ -16,6 +16,7 @@ default-resources:
 
 set-threads:
   - data_ref_info=4
+  - align_import=1
   - align_map=4
   - align_tables=4
   - align_depth=4
@@ -30,6 +31,7 @@ set-resources:
   - data_ref_info:runtime=240
   - data_ref_mmi:mem_mb=20480
   - data_ref_mmi_occ:mem_mb=8192
+  - align_import:mem_mb=4096
   - align_map:mem_mb=49152
   - align_map:runtime=720
   - align_depth:mem_mb=8192

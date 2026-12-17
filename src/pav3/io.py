@@ -3,8 +3,9 @@
 __all__ = [
     'PlainOrGzFile',
     'FastaReader',
+    'ALIGN_FORMATS',
+    'detect_align_format',
     'SamStreamer',
-    'DecodeIterator',
     'NullWriter',
     'ResourceReader',
     'TempDirContainer',
@@ -13,18 +14,20 @@ __all__ = [
 
 import codecs
 from collections.abc import Mapping
+import contextlib
 import gzip
 import importlib.resources
 import os
 from pathlib import Path
 import pysam
-import subprocess
+import re
 import tempfile
 from types import TracebackType
 from typing import (
     AnyStr,
     BinaryIO,
     IO,
+    Iterable,
     Iterator,
     List,
     Optional,
@@ -33,6 +36,8 @@ from typing import (
 )
 
 import Bio.bgzf
+
+from .errors import PavInputError
 
 
 class PlainOrGzFile:
@@ -158,53 +163,198 @@ class FastaReader:
         self.is_open = False
 
 
-class SamStreamer(object):
-    """Stream a SAM, BAM, or CRAM file as a line generator."""
+ALIGN_FORMATS: tuple[str, ...] = ('sam', 'sam.gz', 'bam', 'cram')
+"""Alignment file formats recognized by :func:`detect_align_format` ("sam.gz" is gzip- or bgzip-compressed SAM)."""
 
-    def __init__(self, filename, file_type=None, ref_fa=None) -> None:
+_ALIGN_FORMAT_SNIFF_BYTES = 65536
+"""Bytes read (after decompression) to recognize SAM text."""
+
+
+def _cram_no_ref_download() -> None:
+    """Keep htslib from downloading CRAM reference sequences.
+
+    When a CRAM record is on a sequence missing from the reference FASTA, htslib looks for it by its checksum in
+    "REF_PATH", which defaults to the EBI reference server if not set. PAV reads CRAM only with its own reference, so a
+    missing sequence is an error, not a download (compute nodes often have no internet access, and a download could
+    hang until it times out). If "REF_PATH" is not set, it is set for the rest of the process to a path that cannot
+    exist. A "REF_PATH" set by the user is left alone.
+    """
+    if not os.environ.get('REF_PATH'):
+        os.environ['REF_PATH'] = os.devnull  # htslib appends "/{md5}", which cannot be a file under a device
+
+
+_SAM_HEADER_RE = re.compile(r'^@[A-Za-z][A-Za-z](\t|$)')
+"""SAM header line: "@" and a two-letter record type (e.g. "@HD", "@SQ", "@CO") followed by a tab."""
+
+
+def _is_sam_text(data: bytes) -> bool:
+    """Determine if the start of a file is SAM text.
+
+    The first non-empty line must be a SAM header line or an alignment record with integer FLAG, POS, and MAPQ fields
+    (and at least 11 fields if the whole line is in `data`).
+
+    :param data: First bytes of the file (decompressed).
+
+    :returns: `True` if `data` starts like a SAM file.
+    """
+    # Header text may contain UTF-8 (e.g. paths in @PG CL), and `data` may end in a partial character
+    line_list = data.decode('utf-8', errors='replace').split('\n')
+
+    for i, line in enumerate(line_list):
+        line = line.rstrip('\r')
+
+        if not line.strip():
+            continue
+
+        if line.startswith('@'):
+            return _SAM_HEADER_RE.match(line) is not None
+
+        is_complete = i < len(line_list) - 1  # The last element is not followed by a newline in `data`
+        tok = line.split('\t')
+
+        if len(tok) < (11 if is_complete else 6):
+            return False
+
+        return all(re.fullmatch(r'-?[0-9]+', tok[i]) is not None for i in (1, 3, 4))
+
+    return False
+
+
+def detect_align_format(filename: str | Path) -> str:
+    """Detect the format of an alignment file from its content.
+
+    The file extension is not used. Recognized formats (see ``ALIGN_FORMATS``):
+
+        * "cram": CRAM.
+        * "bam": BAM.
+        * "sam.gz": SAM compressed with gzip or bgzip.
+        * "sam": Uncompressed SAM.
+
+    :param filename: Alignment file name.
+
+    :returns: Format name.
+
+    :raises PavInputError: If the file is missing, not a regular file, empty, or not a recognized alignment format.
+    """
+    path = Path(filename)
+
+    if not path.is_file():
+        raise PavInputError(f'Alignment file is missing or is not a regular file: {filename}')
+
+    with open(path, 'rb') as in_file:
+        data = in_file.read(_ALIGN_FORMAT_SNIFF_BYTES)
+
+    if not data:
+        raise PavInputError(f'Alignment file is empty: {filename}')
+
+    if data[:4] == b'CRAM':
+        return 'cram'
+
+    if data[:2] == b'\x1f\x8b':
+        try:
+            with gzip.open(path, 'rb') as in_file:
+                data = in_file.read(_ALIGN_FORMAT_SNIFF_BYTES)
+        except (OSError, EOFError) as e:
+            raise PavInputError(
+                f'Alignment file is gzip-compressed but cannot be decompressed ({e}): {filename}'
+            ) from e
+
+        if data[:4] == b'BAM\x01':
+            return 'bam'
+
+        if _is_sam_text(data):
+            return 'sam.gz'
+
+    elif _is_sam_text(data):
+        return 'sam'
+
+    raise PavInputError(
+        f'Alignment file is not SAM, BAM, or CRAM (expected SAM, gzip- or bgzip-compressed SAM, BAM, or CRAM): '
+        f'{filename}'
+    )
+
+
+class SamStreamer(object):
+    """Stream a SAM, BAM, or CRAM file as SAM text lines.
+
+    Header lines are yielded first, then one line for each alignment record. Each line ends with a newline.
+
+    SAM files (uncompressed, gzip, or bgzip) are read as text, which avoids parsing records with htslib (htslib limits
+    the query length of a record, and long clipped CIGAR strings can exceed it). BAM and CRAM files are decoded with
+    pysam (htslib) in file order, which does not need an index. CRAM files are decoded with the reference FASTA
+    (`ref_fa`).
+
+    An iterator of lines (not a file name) is passed through unchanged.
+
+    Example::
+
+        with SamStreamer('align.bam') as in_file:
+            for line in in_file:
+                ...
+
+    :ivar filename: File name, or the iterator of lines.
+    :ivar file_type: Format ("sam", "sam.gz", "bam", "cram", or "iter").
+    :ivar ref_fa: Reference FASTA file (needed for CRAM).
+    :ivar threads: Number of htslib decompression threads for BAM and CRAM.
+    """
+
+    def __init__(
+            self,
+            filename: str | Path | Iterable[str],
+            file_type: Optional[str] = None,
+            ref_fa: Optional[str | Path] = None,
+            threads: int = 1,
+    ) -> None:
         """Initialize streamer.
 
-        :param filename: File name.
-        :param file_type: File type.
-        :param ref_fa: Reference FASTA file.
+        :param filename: File name or an iterator of SAM lines.
+        :param file_type: File format ("sam", "sam.gz", "bam", or "cram"), or `None` to detect it from the file
+            content (see :func:`detect_align_format`). "iter" if `filename` is an iterator of lines.
+        :param ref_fa: Reference FASTA file. Required to read CRAM files.
+        :param threads: Number of htslib decompression threads for BAM and CRAM files.
+
+        :raises ValueError: If arguments are invalid.
+        :raises PavInputError: If the file is missing, empty, or not a recognized alignment format.
         """
-        self.filename = filename.strip()
-        self.ref_fa = ref_fa
+        self.ref_fa = str(ref_fa) if ref_fa is not None else None
+        self.threads = max(int(threads), 1)
 
         self.is_open = False
         self.is_closed = False
 
-        # Set type
-        if isinstance(filename, str):
-            filename = filename.strip()
+        self._stack = contextlib.ExitStack()
+        self._align_file = None
+
+        if isinstance(filename, (str, Path)):
+            filename = str(filename).strip()
 
             if not filename:
-                raise RuntimeError('File name is empty')
-
-            filename_lower = filename.lower()
+                raise ValueError('Alignment file name is empty')
 
             if file_type is None:
-                if filename_lower.endswith('.sam') or filename_lower.endswith('.sam.gz'):
-                    file_type = 'sam'
-                elif filename_lower.endswith('.bam'):
-                    file_type = 'bam'
-                elif filename_lower.endswith('.cram'):
-                    file_type = 'cram'
-                else:
-                    raise RuntimeError(
-                        f'File name is not a string (type "{type(filename)}"), '
-                        f'expected SAM, BAM, or CRAM file, but file name does not end with '
-                        f'".sam", ".sam.gz", ".bam", or ".cram"'
+                file_type = detect_align_format(filename)
+            else:
+                file_type = file_type.strip().lower()
+
+                if file_type not in ALIGN_FORMATS:
+                    raise ValueError(
+                        f'Unknown alignment file type "{file_type}" (expected one of {", ".join(ALIGN_FORMATS)}): '
+                        f'{filename}'
                     )
+
+            if file_type == 'cram' and self.ref_fa is None:
+                raise ValueError(f'A reference FASTA file is required to read CRAM: {filename}')
 
         else:
             if file_type is not None and file_type.strip().lower() != 'iter':
-                raise RuntimeError(
-                    f'File name is not a string (type "{type(filename)}"), '
-                    f'expected iterator, but "type" argument is not "iter" (file_type="{file_type}"'
+                raise ValueError(
+                    f'Alignment input is not a file name (type "{type(filename).__name__}"), expected an iterator of '
+                    f'lines, but file_type is not "iter" (file_type="{file_type}")'
                 )
+
             file_type = 'iter'
 
+        self.filename = filename
         self.file_type = file_type
 
     def __enter__(self) -> Iterator[str]:
@@ -212,54 +362,86 @@ class SamStreamer(object):
         if self.is_open:
             raise RuntimeError(f'Enter called: File is already open by this context guard: {self.filename}')
 
-        if self.file_type == 'sam':
-            self.iterator = PlainOrGzFile(self.filename, 'rt').__enter__()
-            self.is_open = True
+        if self.is_closed:
+            raise RuntimeError(f'Enter called: File was closed by this context guard: {self.filename}')
 
-            return self.iterator
-
-        if self.file_type in {'bam', 'cram'}:
-            # self.iterator = DecodeIterator(
-            #     subprocess.Popen(['samtools', 'view', '-h', self.filename], stdout=subprocess.PIPE).stdout
-            # )
-
-            if self.ref_fa is not None:
-                samtools_cmd = ['samtools', 'view', '-h', '-T', self.ref_fa, self.filename]
-            else:
-                samtools_cmd = ['samtools', 'view', '-h', self.filename]
-
-            self.iterator = DecodeIterator(
-                subprocess.Popen(samtools_cmd, stdout=subprocess.PIPE).stdout
+        if self.file_type in {'sam', 'sam.gz'}:
+            self.iterator = self._stack.enter_context(
+                (gzip.open if self.file_type == 'sam.gz' else open)(self.filename, 'rt', encoding='utf-8')
             )
 
-            self.is_open = True
+        elif self.file_type in {'bam', 'cram'}:
+            if self.file_type == 'cram':
+                _cram_no_ref_download()
 
-            return self.iterator
+            # Quiet while opening: htslib reports a missing index as an error, but reading in order does not use one
+            verbosity = pysam.set_verbosity(0)
 
-        if self.file_type == 'iter':
-            self.iterator = self.filename
+            try:
+                self._align_file = self._stack.enter_context(pysam.AlignmentFile(
+                    self.filename,
+                    'rc' if self.file_type == 'cram' else 'rb',
+                    check_sq=False,
+                    reference_filename=self.ref_fa if self.file_type == 'cram' else None,
+                    threads=self.threads,
+                ))
+            except (OSError, ValueError) as e:
+                raise PavInputError(
+                    f'Error reading alignment file ({self.file_type.upper()}): {e}: {self.filename}'
+                ) from e
 
-            self.is_open = True
+            finally:
+                pysam.set_verbosity(verbosity)
 
-            return self.iterator
+            self.iterator = self._align_lines()
 
-        raise RuntimeError(f'Unknown file type: {self.file_type}')
+        elif self.file_type == 'iter':
+            self.iterator = iter(self.filename)
+
+        else:
+            raise RuntimeError(f'Unknown file type: {self.file_type}')
+
+        self.is_open = True
+
+        return self.iterator
+
+    def _align_lines(self) -> Iterator[str]:
+        """Yield SAM header lines and records from an open BAM or CRAM file.
+
+        :yields: SAM lines (with a trailing newline).
+
+        :raises PavInputError: If htslib fails to decode a record (e.g. truncated file or reference mismatch).
+        """
+        for line in str(self._align_file.header).splitlines():
+            if line.strip():
+                yield line + '\n'
+
+        try:
+            for record in self._align_file:
+                yield record.to_string() + '\n'
+
+        except (OSError, ValueError) as e:
+            raise PavInputError(
+                f'Error reading alignment records ({self.file_type.upper()}): {e}: {self.filename}'
+            ) from e
+
+    def close(self) -> None:
+        """Close the file (if open)."""
+        self._stack.close()
+        self._align_file = None
+
+        if self.is_open:
+            self.is_open = False
+            self.is_closed = True
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         """Exit context guard."""
         if not self.is_open:
             raise RuntimeError(f'Exit called: File is not open by this context guard: {self.filename}')
 
-        if self.file_type == {'bam', 'cram'}:
-            self.iterator.close()
+        self.close()
 
-        elif self.file_type == 'sam':
-            self.iterator.__exit__(exc_type, exc_value, traceback)
-
-        self.is_open = False
-        self.is_closed = True
-
-    def __iter__(self):
+    def __iter__(self) -> Iterator[str]:
         """Return SAM line iterator."""
         if self.is_closed:
             raise RuntimeError('Iterator is closed')
@@ -268,29 +450,6 @@ class SamStreamer(object):
             self.__enter__()
 
         return self.iterator
-
-
-class DecodeIterator(object):
-    """Utility iterator for decoding bytes to strings.
-
-    Needed by SamStreamer for streaming BAM & CRAM files.
-    """
-
-    def __init__(self, iterator) -> None:
-        """Initialize iterator."""
-        self.iterator = iterator
-
-    def __iter__(self) -> Iterator[str]:
-        """Return iterator."""
-        return self
-
-    def __next__(self) -> str:
-        """Return next item."""
-        return next(self.iterator).decode()
-
-    def close(self) -> None:
-        """Close iterator."""
-        self.iterator.close()
 
 
 class NullWriter(object):
@@ -598,18 +757,28 @@ class NullContext:
 
 
 class BGZFWriterIO(IO[bytes]):
-    """A BGZFWriter IO compatible wrapper that fixes bugs in the BGZF writer."""
+    """A BGZFWriter IO compatible wrapper that fixes bugs in the BGZF writer.
+
+    Text is encoded with `encoding` (UTF-8 by default). `Bio.bgzf.BgzfWriter` encodes text as latin-1, which fails on
+    characters it cannot encode and writes others in a form UTF-8 readers cannot decode.
+
+    :param filename: Output file.
+    :param encoding: Text encoding.
+    :param compresslevel: Compression level (0-9, see `Bio.bgzf.BgzfWriter`).
+    """
     file_path: Path
 
     def __init__(
             self,
             filename: str | Path,
             encoding: str = 'utf-8',
+            compresslevel: int = 6,
     ) -> None:
         self.file_path = Path(filename)
         self._bgzf_file = None
         self._mode = 'wb'
         self._encoding = encoding
+        self._compresslevel = compresslevel
 
         # Raises an exception if the encoding is unknown
         codecs.lookup(self._encoding)
@@ -618,7 +787,7 @@ class BGZFWriterIO(IO[bytes]):
         if self._bgzf_file is not None:
             raise IOError('Cannot open BGZF File: Already open')
 
-        self._bgzf_file = Bio.bgzf.BgzfWriter(self.file_path, self._mode)
+        self._bgzf_file = Bio.bgzf.BgzfWriter(self.file_path, self._mode, compresslevel=self._compresslevel)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:

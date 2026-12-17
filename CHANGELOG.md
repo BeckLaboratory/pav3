@@ -25,6 +25,20 @@ https://common-changelog.org/
 ## Unreleased
 
 ### Changed
+- Alignment match ("M") operations are expanded to "=" and "X" by comparing bases as minimap2 `--eqx` does
+  (`pav3.seq.NT4`, moved from `pav3.aligner._seed_kernel`): A, C, G, and T (U is T) match themselves in either case,
+  and all other characters (N and IUPAC codes) are one class that matches itself. Before, different non-ACGT characters
+  (e.g. R and N) were mismatches, and U did not match T.
+- The alignment file `align_map` writes for `align_tables` is renamed from
+  `temp/{asm_name}/align/trim-none/align_qry_{hap}.sam.gz` to `temp/{asm_name}/align/align_map_{hap}.sam.gz` (imported
+  alignments are `temp/{asm_name}/align/align_import_{hap}.sam.gz`). `trim-none` now names the alignment table after
+  alignment finishing, not the aligner output. Run directories with finished alignment tables are not affected.
+- Secondary alignments (flag 0x100) are dropped when alignment tables are read, before alignment indexes are assigned
+  (`sam_to_align_table`, new argument `drop_secondary`), so alignments with secondary records give the same tables as
+  PAV's own alignments (minimap2 `--secondary=no`). `pav3 lift -a` keeps them, as before.
+- Alignment files are read by content, not by file extension: SAM (uncompressed, gzip, or bgzip), BAM, or CRAM
+  (`pav3.io.detect_align_format`). BAM and CRAM are read with pysam instead of `samtools view`, so `samtools` is no
+  longer needed (e.g. `pav3 lift -a` with BAM or CRAM).
 - An off-target feature over 50 bp makes a large variant complex (CPX) whether or not the inserted sequence aligns
   elsewhere in the reference. A complex variant pays a template switch for each aligned segment, which an insertion
   or deletion does not, so an INS or DEL with aligned inserted sequence stayed INS or DEL to a larger feature: 125 bp
@@ -157,6 +171,21 @@ https://common-changelog.org/
   chr7:128-129 Mbp are now called.
 
 ### Added
+- Alignment importing: existing alignments (SAM, BAM, or CRAM) in `align_*` columns of the assembly table (e.g.
+  `align_h1` for `hap_h1`) are used instead of aligning with minimap2 (new rule `align_import`, module
+  `pav3.align.external`). The new option `align_import` imports alignments where a file is given (`auto`, default),
+  requires a file for every haplotype (`required`), or ignores alignment files (`disabled`). A missing alignment file
+  or one that is not SAM, BAM, or CRAM stops the workflow when it starts. Imported alignments are checked:
+  - Header: lengths (`LN`) and checksums (`M5`) of reference sequences must match the reference. CRAM headers must
+    have checksums, and they are always checked. `align_import_skip_checksum` skips checksums for SAM and BAM.
+  - Records: reference and query sequence names must be in the reference and assembly, and query lengths must match
+    the assembly. All sequences that fail are reported together.
+  - SEQ, when present, must have the query length of the CIGAR string. With `align_import_check_seq` (off by default),
+    SEQ is also compared with the assembly.
+
+  Imported alignments are written like PAV's own (bgzipped SAM without SEQ and QUAL) and are used from
+  `align_tables` on. `M` operations are expanded with the assembly when SEQ is removed (the assembly FASTA is opened
+  once instead of for each record).
 - Remapped insertions: the inserted sequence of intra-alignment insertions (at least 50 bp) is mapped to the
   reference in query orientation (new rule `call_ins_remap`, parameter `ins_remap`, on by default) and written to
   `results/{asm_name}/align/{hap}/ins_remapped.parquet` as alignment records (`alignment_source` 3, alignment indexes
@@ -242,6 +271,7 @@ https://common-changelog.org/
   duplicated loci (`,TD` after the strand in `dup`).
 
 ### Removed
+- `pav3.io.DecodeIterator`, which decoded `samtools view` output for `SamStreamer`.
 - **Breaking:** Modules `pav3.align.op` and `pav3.align.score` moved to agglovar. Import `agglovar.align.op` and
   `agglovar.align.score` instead; see the agglovar changelog for API differences. PAV keeps its own score model
   defaults (`pav3.const.DEFAULT_ALIGN_SCORE_PARAMS`), and `pav3.params.get_score_model()` uses them when no model is
@@ -262,6 +292,23 @@ https://common-changelog.org/
   merging now handles the noisy alignments smoothing was meant for.
 
 ### Fixed
+- Alignment records with "M" operations and no SEQ (`sam_to_align_table`) read the wrong assembly bases when the
+  record was reverse-complemented and hard-clipped only on its left end in SAM order (e.g. a supplementary record
+  ending at the start of its contig), so most matched bases became mismatches. PAV's own alignments use "=" and "X"
+  (minimap2 `--eqx`) and were not affected. Imported alignments are: they have no SEQ when alignment tables are read,
+  and "M" operations come from other aligner settings and from CRAM, which decodes "=" and "X" as "M" (5 of 13,683
+  records of HG00733 h1 with operations changed to "M").
+- Warnings about the configuration and assembly table (`pav3.pipeline`, e.g. an assembly without haplotypes) were not
+  shown in workflow runs, since the `pav3` package logs to a `NullHandler`. The Snakefile now shows them.
+- Reading BAM and CRAM files (`pav3.io.SamStreamer`) did not check whether `samtools view` failed, so a truncated
+  file or a decoding error gave a silently shortened alignment table (e.g. `pav3 lift -a`), and the `samtools`
+  process was never closed. Decoding errors now stop with the file path. CRAM reference sequences are not downloaded
+  from the EBI reference server: reading a CRAM file sets `REF_PATH` to a local path for the rest of the process unless
+  the user set it.
+- Non-ASCII text in alignment headers (e.g. a minimap2 `@PG` command line with a non-ASCII path) was written to the
+  alignment file `align_tables` reads as latin-1 (`Bio.bgzf.BgzfWriter`), so characters outside latin-1 failed the
+  job and others could not be read back as UTF-8. Alignment files and headers (`align_headers.gz`) are now written and
+  read as UTF-8 (`pav3.io.BGZFWriterIO`, which now takes a compression level).
 - Intra-alignment inversions are called on untrimmed alignment records but were never filtered by alignment trimming
   (`TRIMQRY`, `TRIMREF`), so redundant records could each give a passing call for the same inversion. An inversion is
   now filtered if trimming removed the query base at the center of the inverted region, so when two records call the

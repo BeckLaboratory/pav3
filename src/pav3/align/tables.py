@@ -5,6 +5,7 @@ __all__ = [
     'NAMED_COORD_COLS',
     'DEPTH_SCHEMA',
     'align_to_seq_ops',
+    'qry_hard_clip_start',
     'seq_to_align_ops',
     'sam_to_align_table',
     'align_depth_table',
@@ -32,8 +33,7 @@ from .. import const, schema
 
 from ..io import SamStreamer
 from ..params import get_score_model
-from ..region import Region
-from ..seq import region_seq_fasta, rev_compl
+from ..seq import NT4, rev_compl
 
 from .features import FeatureGenerator
 from .lcmodel import LCAlignModel, null_model
@@ -65,6 +65,25 @@ DEPTH_SCHEMA = {
 """Schema for alignment depth tables."""
 
 
+def qry_hard_clip_start(
+        op_arr: np.ndarray,
+        is_rev: bool,
+) -> int:
+    """Get the number of hard-clipped bases before the first query base of an alignment record (query orientation).
+
+    This is the query position of the first base in SEQ (or of the first aligned base if all clipping is hard). The
+    query is reverse-complemented in reverse records, so its first bases are at the end of the operations.
+
+    :param op_arr: Operation array (N x 2 int, operation code and length).
+    :param is_rev: `True` if the record is reverse-complemented.
+
+    :returns: Hard-clipped bases before the first query base.
+    """
+    clip_op = op_arr[-1] if is_rev else op_arr[0]
+
+    return int(clip_op[1]) if clip_op[0] == op.H else 0
+
+
 def align_to_seq_ops(
         op_arr: np.ndarray,
         qry_seq: str,
@@ -73,8 +92,13 @@ def align_to_seq_ops(
     """Expand alignment match ("M") operations into sequence match ("=") and mismatch ("X") operations.
 
     Walks the operation array and, for each alignment match operation, compares the corresponding
-    query and reference bases to produce runs of identical bases ("=") and differing bases ("X").
+    query and reference bases to produce runs of matching bases ("=") and mismatching bases ("X").
     All other operations are passed through unchanged.
+
+    Bases are compared by their minimap2 codes (``pav3.seq.NT4``), so alignments with "M" operations give the same
+    operations as minimap2 output with "--eqx": A, C, G, and T (U is T) match themselves in either case, and all other
+    characters (N and IUPAC ambiguity codes) are one code that matches itself. N matches N or R, but not A, and Y does
+    not match C or T.
 
     :param op_arr: Operation array (N x 2 int), first column is the operation code and second is
         the operation length.
@@ -93,8 +117,8 @@ def align_to_seq_ops(
     if ref_seq == '*':
         raise ValueError('Cannot expand "M" operations: reference sequence is missing ("*")')
 
-    qry_arr = np.frombuffer(qry_seq.upper().encode('ascii'), dtype=np.uint8)
-    ref_arr = np.frombuffer(ref_seq.upper().encode('ascii'), dtype=np.uint8)
+    qry_arr = NT4[np.frombuffer(qry_seq.encode('ascii'), dtype=np.uint8)]
+    ref_arr = NT4[np.frombuffer(ref_seq.encode('ascii'), dtype=np.uint8)]
 
     consumes_ref = set(op.CONSUMES_REF_ARR.tolist())
     consumes_qry = set(op.CONSUMES_QRY_ARR.tolist())
@@ -176,6 +200,7 @@ def sam_to_align_table(
         qry_fa_filename: Optional[str] = None,
         collect_qry_fai: bool = False,
         collect_qry_seq: bool = False,
+        drop_secondary: bool = True,
 ) -> pl.DataFrame | tuple[pl.DataFrame, pl.DataFrame, Optional[dict[str, str]]]:
     """Read alignment records from a SAM file.
 
@@ -198,13 +223,16 @@ def sam_to_align_table(
     :param align_features: List of alignment features to add to the alignment table. May be an iterable of feature names
         or a single string indicating a named feature set ("align_table" is the default  features for alignment
         tables, "all" is all known features). If None, use "align_table".
-    :param flag_filter: Filter alignments matching these flags.
+    :param flag_filter: Filter alignments matching these flags (records are kept and tagged with the "ALIGN" filter).
     :param ref_fa_filename: Reference FASTA filename.
     :param qry_fa_filename: Query FASTA filename. Required if "M" alignment operations are present and sequence fields
         are missing.
     :param collect_qry_fai: Derive query lengths from the alignment records and return them (allows `df_qry_fai=None`).
     :param collect_qry_seq: Retain forward-oriented query sequences recovered from primary records. Implies returning
         the query data tuple.
+    :param drop_secondary: Drop secondary alignments (flag 0x100). They are dropped before alignment indexes are
+        assigned, so an alignment file with secondary alignments gives the same table (including "align_index") as the
+        same alignments made without them (e.g. minimap2 with and without "--secondary=no").
 
     :returns: The alignment table, or, when `collect_qry_fai` or `collect_qry_seq` is set, a tuple of
         (alignment table, query FAI, query sequence dict or `None`).
@@ -263,6 +291,7 @@ def sam_to_align_table(
     line_number = 0
 
     ref_fasta = pysam.FastaFile(ref_fa_filename) if ref_fa_filename is not None else None
+    qry_fasta = None  # Opened when needed for "M" operations without SEQ
 
     with SamStreamer(str(sam_path), ref_fa=ref_fa_filename) as in_file:
         for line in in_file:
@@ -274,12 +303,18 @@ def sam_to_align_table(
                 if line.startswith('@') or not line:
                     continue
 
-                align_index += 1
-
                 tok = line.split('\t')
 
                 if len(tok) < 11:
                     raise ValueError(f'Expected at least 11 fields, received {len(tok)} at line {line_number}')
+
+                flags = int(tok[1])
+
+                # Drop secondary alignments before they get an alignment index
+                if drop_secondary and flags & 0x100:
+                    continue
+
+                align_index += 1
 
                 # Note: values are prefixed with type and colon, (e.g. {"NM": "i:579204"}).
                 tag = dict(val.split(':', 1) for val in tok[11:])
@@ -298,7 +333,6 @@ def sam_to_align_table(
                 else:
                     tag_rg = None
 
-                flags = int(tok[1])
                 mapq = int(tok[4])
                 is_rev = bool(flags & 0x10)
 
@@ -328,23 +362,16 @@ def sam_to_align_table(
                                 'but qry_fa_filename was not provided'
                             )
 
-                        qry_hard_offset = (
-                            int(op_arr[-1, 1]) if (is_rev and op_arr[-1, 0] == op.H)
-                            else int(op_arr[0, 1]) if op_arr[0, 0] == op.H
-                            else 0
-                        )
-
+                        qry_hard_offset = qry_hard_clip_start(op_arr, is_rev)
                         qry_len_m = int(np.sum(op_arr[np.isin(op_arr[:, 0], op.CONSUMES_QRY_ARR), 1]))
 
-                        qry_seq_m = region_seq_fasta(
-                            Region(
-                                chrom=tok[0].strip(),
-                                pos=qry_hard_offset,
-                                end=qry_hard_offset + qry_len_m,
-                                is_rev=is_rev
-                            ),
-                            qry_fa_filename
-                        )
+                        if qry_fasta is None:
+                            qry_fasta = pysam.FastaFile(qry_fa_filename)
+
+                        qry_seq_m = qry_fasta.fetch(tok[0].strip(), qry_hard_offset, qry_hard_offset + qry_len_m)
+
+                        if is_rev:
+                            qry_seq_m = rev_compl(qry_seq_m)
 
                     op_arr = align_to_seq_ops(op_arr, qry_seq_m, ref_seq_m)
 
@@ -361,10 +388,7 @@ def sam_to_align_table(
                 len_qry = np.sum(op_arr[np.isin(op_arr[:, 0], op.CONSUMES_QRY_ARR), 1])
                 len_ref = np.sum(op_arr[np.isin(op_arr[:, 0], op.CONSUMES_REF_ARR), 1])
 
-                if is_rev:
-                    pos_qry = op_arr[-1, 1] * (op_arr[-1, 0] == op.H)
-                else:
-                    pos_qry = op_arr[0, 1] * (op_arr[0, 0] == op.H)
+                pos_qry = qry_hard_clip_start(op_arr, is_rev)
 
                 # Check sequences
                 chrom = tok[2].strip()
@@ -422,6 +446,9 @@ def sam_to_align_table(
 
     if ref_fasta is not None:
         ref_fasta.close()
+
+    if qry_fasta is not None:
+        qry_fasta.close()
 
     # Derive the query FAI from the alignment records if it was not provided
     if df_qry_fai is None:

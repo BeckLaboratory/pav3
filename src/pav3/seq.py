@@ -1,6 +1,7 @@
 """Routines for aligned contigs."""
 
 __all__ = [
+    'NT4',
     'ref_kmers',
     'region_seq_fasta',
     'variant_seq_from_region',
@@ -19,12 +20,22 @@ import agglovar
 import Bio.Seq
 import Bio.SeqIO
 import Bio.SeqRecord
+import numpy as np
 import polars as pl
 import pysam
 
 from .region import Region
 
 _COMP = str.maketrans('ACGTUMRWSYKVHDBNacgtumrwsykvhdbn', 'TGCAAKYWSRMBDHVNtgcaakywsrmbdhvn')
+
+NT4 = np.full(256, 4, dtype=np.uint8)
+"""Base to 2-bit code (A=0, C=1, G=2, T/U=3, anything else 4), case-insensitive (minimap2 ``seq_nt4_table``).
+
+Indexed by character code. minimap2 compares these codes for "=" and "X" operations ("--eqx"), so all characters other
+than A, C, G, T, and U (N and IUPAC ambiguity codes) are one code that matches itself.
+"""
+
+NT4[np.frombuffer(b'ACGTUacgtu', dtype=np.uint8)] = [0, 1, 2, 3, 3] * 2
 
 
 def rev_compl(seq: str) -> str:

@@ -3,6 +3,7 @@
 import importlib
 
 __all__ = [
+    'external',
     'features',
     'lcmodel',
     'lift',

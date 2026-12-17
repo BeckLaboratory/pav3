@@ -9,6 +9,7 @@ __all__ = [
     'sample_hap_iter',
     'get_asm_config',
     'get_asm_input_list',
+    'get_align_import_path',
     'expand_input',
     'get_rule_input_list',
     'input_tuples_to_fasta',
@@ -41,8 +42,11 @@ import yaml
 
 import agglovar
 
+from .errors import PavConfigError
+from .io import detect_align_format
 from .params import CONFIG_PARAM_DICT, PavParams
 from .seq import fa_to_record_iter, gfa_to_record_iter
+from .util import name_list
 
 logger = logging.getLogger(__name__)
 
@@ -203,6 +207,29 @@ def sample_hap_iter(
                 yield sample_name, hap_name
 
 
+def _split_asm_entry(
+        entry: Optional[str],
+        asm_name: str,
+        hap: str,
+) -> list[str]:
+    """Format an assembly table entry and split it into its values.
+
+    "{asm_name}", "{sample}" (both the assembly name), and "{hap}" are replaced, and values are separated by ";".
+
+    :param entry: Assembly table entry, or `None` if empty.
+    :param asm_name: Assembly name.
+    :param hap: Haplotype.
+
+    :returns: Values (empty if `entry` is `None` or has no values).
+    """
+    if entry is None:
+        return []
+
+    entry = entry.format(asm_name=asm_name, sample=asm_name, hap=hap)
+
+    return [val.strip() for val in entry.split(';') if val.strip()]
+
+
 def get_asm_config(
         asm_name: str,
         hap: str,
@@ -234,20 +261,11 @@ def get_asm_config(
     # Get assembly table entry
     asm_table_entry = asm_table.row(by_predicate=pl.col('name') == asm_name, named=True)
 
-    # Get filename pattern
-    assembly_input = asm_table_entry[f'hap_{hap}']
-
-    if assembly_input is not None:
-        assembly_input = assembly_input.format(asm_name=asm_name, sample=asm_name, hap=hap)
-        assembly_input = [val.strip() for val in assembly_input.split(';') if val.strip()]
-    else:
-        assembly_input = []
-
     # Return config dictionary
     return {
         'asm_name': asm_name,
         'hap': hap,
-        'assembly_input': assembly_input,
+        'assembly_input': _split_asm_entry(asm_table_entry[f'hap_{hap}'], asm_name, hap),
     }
 
 
@@ -281,6 +299,102 @@ def get_asm_input_list(
         )
 
     return assembly_input
+
+
+_ALIGN_IMPORT_DISABLED_WARNED: set[tuple[str, str]] = set()
+"""Haplotypes warned about an ignored alignment file ("align_import" is "disabled"), once per process."""
+
+
+def _get_align_import_entry(
+        asm_name: str,
+        hap: str,
+        asm_table: pl.DataFrame
+) -> Optional[str]:
+    """Get the alignment file set for a haplotype in the assembly table ("align_{hap}" column).
+
+    The value is formatted like haplotype inputs ("{asm_name}", "{sample}", and "{hap}" are replaced). The file is not
+    checked, and the "align_import" option is not applied (see :func:`get_align_import_path`).
+
+    :param asm_name: Assembly name.
+    :param hap: Haplotype.
+    :param asm_table: Assembly table.
+
+    :returns: Alignment file path, or `None` if the column is missing or empty for this assembly.
+
+    :raises PavConfigError: If the entry lists more than one file.
+    """
+    align_col = f'align_{hap}'
+
+    if align_col not in asm_table.columns:
+        return None
+
+    align_list = _split_asm_entry(
+        asm_table.row(by_predicate=pl.col('name') == asm_name, named=True)[align_col], asm_name, hap
+    )
+
+    if len(align_list) > 1:
+        raise PavConfigError(
+            f'Alignment importing supports one alignment file per haplotype, found {len(align_list)} '
+            f'(assembly "{asm_name}", column "{align_col}"): {"; ".join(align_list)}'
+        )
+
+    return align_list[0] if align_list else None
+
+
+def get_align_import_path(
+        asm_name: str,
+        hap: str,
+        asm_table: pl.DataFrame,
+        pav_config: Optional[dict[str, Any]] = None,
+) -> Optional[str]:
+    """Get the alignment file to import for a haplotype, or `None` if PAV aligns the haplotype.
+
+    Applies the "align_import" option:
+
+        * "auto": Import the alignment file if one is set ("align_{hap}" column of the assembly table).
+        * "required": An alignment file must be set.
+        * "disabled": Ignore alignment files (a warning is logged once per haplotype if one is set).
+
+    An alignment file to import must exist and be SAM (uncompressed, gzip, or bgzip), BAM, or CRAM (detected from the
+    file content). Workflow input functions call this function, so a missing or bad file stops the workflow before any
+    job runs, even if the alignment tables are already up to date.
+
+    :param asm_name: Assembly name.
+    :param hap: Haplotype.
+    :param asm_table: Assembly table.
+    :param pav_config: PAV configuration.
+
+    :returns: Alignment file path or `None`.
+
+    :raises PavConfigError: If "align_import" is "required" and no alignment file is set, or more than one file is set.
+    :raises PavInputError: If the alignment file is missing, empty, or not a recognized alignment format.
+    """
+    align_import = PavParams(asm_name, pav_config, asm_table).align_import
+    align_path = _get_align_import_entry(asm_name, hap, asm_table)
+
+    if align_import == 'disabled':
+        if align_path is not None and (asm_name, hap) not in _ALIGN_IMPORT_DISABLED_WARNED:
+            _ALIGN_IMPORT_DISABLED_WARNED.add((asm_name, hap))
+
+            logger.warning(
+                f'Alignment importing is disabled ("align_import" is "disabled"), ignoring the alignment file for '
+                f'{asm_name} haplotype {hap} (PAV aligns this haplotype): {align_path}'
+            )
+
+        return None
+
+    if align_path is None:
+        if align_import == 'required':
+            raise PavConfigError(
+                f'Alignment importing is required ("align_import" is "required"), but no alignment file is set for '
+                f'{asm_name} haplotype {hap} (assembly table column "align_{hap}")'
+            )
+
+        return None
+
+    detect_align_format(align_path)
+
+    return align_path
 
 
 def expand_input(
@@ -619,9 +733,13 @@ def read_assembly_table(
 
         - name: Assembly name.
         - hap_NAME: Assembly source for a haplotype with NAME (e.g. NAME == "h1").
+        - align_NAME: Alignment file to import for haplotype NAME (optional, input columns "ALIGN_NAME" or "ALIGN1"
+          for "HAP1"). Each alignment column must have a matching haplotype column, and an alignment file may only be
+          set for a haplotype with an assembly source.
         - config: Assembly configuration (e.g. "reference" or "sample" or "reference,sample").
 
-    The columns are normalized such that empty haplotype or configuration fields contain Null (not empty strings).
+    The columns are normalized such that empty haplotype, alignment, or configuration fields contain Null (not empty
+    strings).
     There will always be a "name" column, a "config" column, and at least one haplotype column. All strings in these
     standard columns are stripped of leading and trailing whitespace.
 
@@ -716,6 +834,7 @@ def read_assembly_table(
     # Map haplotype names to column names
     hap_list = list()
     hap_col_map = dict()
+    align_col_map = dict()
     filter_list = list()
     unknown_cols = list()
 
@@ -726,6 +845,22 @@ def read_assembly_table(
 
         elif match_hap_num := re.search(r'^HAP([0-9]+)$', col, re.IGNORECASE):
             hap = f'h{match_hap_num[1]}'
+
+        elif (
+                (match_align_named := re.search(r'^ALIGN_([a-zA-Z0-9-+.]+)$', col, re.IGNORECASE))
+                or (match_align_num := re.search(r'^ALIGN([0-9]+)$', col, re.IGNORECASE))
+        ):
+            # Alignment file to import for a haplotype (named like haplotype columns)
+            align_hap = match_align_named[1] if match_align_named else f'h{match_align_num[1]}'
+
+            if align_hap in align_col_map:
+                raise ValueError(
+                    f'Duplicate alignment column for haplotype "{align_hap}" found in assembly table (columns '
+                    f'{align_col_map[align_hap]} and {col}): {assembly_table_path}'
+                )
+
+            align_col_map[align_hap] = col
+            continue
 
         elif re.search(r'^FILTER_([a-zA-Z0-9-+.]+)$', col, re.IGNORECASE):
             filter_list.append(col)
@@ -756,26 +891,47 @@ def read_assembly_table(
     if not hap_list:
         raise ValueError(f'No haplotype columns found in assembly table: {assembly_table_path}')
 
-    # Set index and column names
-    df = df.rename({col: f'hap_{hap}' for hap, col in hap_col_map.items()})
+    if no_hap_cols := [col for hap, col in align_col_map.items() if hap not in hap_col_map]:
+        raise ValueError(
+            f'Alignment columns without a matching haplotype column found in assembly table (e.g. "ALIGN_h1" needs '
+            f'"HAP_h1"): {", ".join(sorted(no_hap_cols))}: {assembly_table_path}'
+        )
 
-    # Strip hap and config columns, set empty values to null
-    for hap in hap_list:
+    # Set index and column names
+    df = df.rename(
+        {col: f'hap_{hap}' for hap, col in hap_col_map.items()}
+        | {col: f'align_{hap}' for hap, col in align_col_map.items()}
+    )
+
+    # Strip hap, align, and config columns, set empty values to null
+    for col in [f'hap_{hap}' for hap in hap_list] + [f'align_{hap}' for hap in align_col_map]:
         df = (
             df
             .with_columns(
-                pl.col(f'hap_{hap}')
+                pl.col(col)
+                .cast(pl.String)
                 .str.strip_chars()
             )
             .with_columns(
                 pl.when(
-                    pl.col(f'hap_{hap}') == ''
+                    pl.col(col) == ''
                 )
                 .then(None)
-                .otherwise(pl.col(f'hap_{hap}'))
-                .alias(f'hap_{hap}')
+                .otherwise(pl.col(col))
+                .alias(col)
             )
         )
+
+    # Alignment files need an assembly for the haplotype
+    for hap in align_col_map:
+        if no_hap_names := (
+            df.filter(pl.col(f'align_{hap}').is_not_null() & pl.col(f'hap_{hap}').is_null())['name'].to_list()
+        ):
+            raise ValueError(
+                f'Assembly table sets an alignment file without an assembly for haplotype "{hap}" (column '
+                f'"{align_col_map[hap]}" is set, but "{hap_col_map[hap]}" is empty): '
+                f'{name_list(no_hap_names)}: {assembly_table_path}'
+            )
 
     df = (
         df

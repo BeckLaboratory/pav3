@@ -18,18 +18,10 @@ from agglovar.align import op
 import numpy as np
 from numba import njit
 
+from ..seq import NT4
+
 U64_MAX = np.uint64(0xffffffffffffffff)
 """Maximum unsigned 64-bit integer (empty minimizer slot)."""
-
-NT4 = np.full(256, 4, dtype=np.uint8)
-"""Base to 2-bit code (A=0, C=1, G=2, T/U=3, anything else 4), case-insensitive (minimap2 ``seq_nt4_table``)."""
-
-for _i, _base in enumerate('ACGT'):
-    NT4[ord(_base)] = _i
-    NT4[ord(_base.lower())] = _i
-
-NT4[ord('U')] = 3
-NT4[ord('u')] = 3
 
 
 def encode_seq(seq: str | bytes) -> np.ndarray:

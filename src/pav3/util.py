@@ -4,6 +4,7 @@ __all__ = [
     'as_bool',
     'collapse_to_set',
     'init_logger',
+    'name_list',
     'require_optional_module',
 ]
 
@@ -97,6 +98,22 @@ def as_bool(
         return None
 
     raise ValueError('Cannot interpret as boolean value: {}'.format(val))
+
+
+def name_list(
+        names: Iterable[str],
+        n: int = 3,
+) -> str:
+    """Quote the first names of a list for a message, adding "..." if there are more.
+
+    :param names: Names in order.
+    :param n: Number of names to show.
+
+    :returns: Names (e.g. '"chrA", "chrB", "chrC", ...').
+    """
+    names = list(names)
+
+    return ', '.join(f'"{name}"' for name in names[:n]) + (', ...' if len(names) > n else '')
 
 
 def collapse_to_set(

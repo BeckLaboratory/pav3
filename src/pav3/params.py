@@ -317,6 +317,10 @@ class _ConfigParamElement(object):
         if val is None:
             return val
 
+        # Surrounding whitespace is not part of a value (e.g. " true " or " Auto " in the assembly table)
+        if isinstance(val, str):
+            val = val.strip()
+
         # Check and cast type
         if self.val_type == 'int':
             try:
@@ -363,7 +367,10 @@ class _ConfigParamElement(object):
 
         # Check allowed values
         if self.allowed is not None and val not in self.allowed:
-            raise ValueError(f'Illegal value for {self.name}: {val} (allowed values: {self.allowed})')
+            raise ValueError(
+                f'Illegal value for {self.name}: "{val}" (allowed values: '
+                f'{", ".join(f'"{v}"' for v in sorted(self.allowed, key=str))})'
+            )
 
         # Enforce min/max
         if self.min is not None:
@@ -397,6 +404,33 @@ class _ConfigParamElement(object):
 _CONFIG_PARAM_LIST: list[_ConfigParamElement] = [
 
     # Alignments
+    _ConfigParamElement(
+        'align_import', 'str', 'auto', allowed={'auto', 'required', 'disabled'}, to_lower=True,
+        description='Alignment importing: use existing alignments (SAM, BAM, or CRAM) from "align_{hap}" columns of '
+                    'the assembly table instead of aligning with "aligner". "auto": import an alignment file where '
+                    'one is given and align the other haplotypes. "required": every haplotype must have an alignment '
+                    'file (prevents mixing PAV and imported alignments in one run). "disabled": ignore alignment '
+                    'files and align every haplotype (warns for each haplotype with an alignment file). Imported '
+                    'alignments are checked against the reference and the assembly before they are used. Aligner '
+                    'options ("aligner", "align_params") do not apply to imported alignments.'
+    ),
+    _ConfigParamElement(
+        'align_import_skip_checksum', 'bool', False,
+        description='Alignment importing: do not compare the reference sequence checksums in the header of SAM and '
+                    'BAM alignment files (@SQ M5 tags) with the reference. Ignored for CRAM, which is always checked '
+                    'because CRAM records are decoded with the reference. Sequence names and lengths are always '
+                    'checked.',
+        advanced=True
+    ),
+    _ConfigParamElement(
+        'align_import_check_seq', 'bool', False,
+        description='Alignment importing: compare the query sequence of alignment records (SEQ, when present) with '
+                    'the assembly, and fail on the first record that does not match. Catches alignments of a '
+                    'different version of the assembly with the same sequence names and lengths (e.g. another '
+                    'polishing round). Only A, C, G, and T are compared (case-insensitive). Adds about 10 seconds '
+                    'for a 3 Gbp haplotype.',
+        advanced=True
+    ),
     _ConfigParamElement(
         'aligner', 'str', allowed={'minimap2', 'lra'}, default='minimap2', is_null=True,
         description='Alignment program to use.'
