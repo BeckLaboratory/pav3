@@ -151,22 +151,22 @@ def dup_subtype_expr(
     Null values are read as False. Callers decide what "inverted" means for a copy on another reference sequence (see
     `pav3.const.DUP_SUBTYPE_DISPERSED`).
 
+    Either argument may be a plain literal (e.g. ``pl.lit(True)``) because no function is applied to the arguments.
+    Polars 1.42.1 fails on a frame with more than one chunk when a function of literals only that it does not fold to a
+    constant (e.g. ``pl.lit(True).fill_null(False)``) appears more than once in a projection: common subexpression
+    elimination factors it out ("ShapeError: unable to add a column of length 0 to a DataFrame of height 1", or
+    "cannot evaluate two Series of different lengths").
+
     :param tandem: Boolean expression, True if the copy is adjacent to the duplicated region.
     :param inv: Boolean expression, True if the copy is in the opposite orientation of the duplicated region.
 
     :returns: String expression with one of the `pav3.const.DUP_SUBTYPES` values.
     """
-    tandem = tandem.fill_null(False)
-    inv = inv.fill_null(False)
-
+    # A null condition selects "otherwise", so nulls read as False without fill_null
     return (
-        pl.when(tandem & inv)
-        .then(pl.lit(DUP_SUBTYPE_TANDEM_INV))
-        .when(tandem)
-        .then(pl.lit(DUP_SUBTYPE_TANDEM))
-        .when(inv)
-        .then(pl.lit(DUP_SUBTYPE_INV))
-        .otherwise(pl.lit(DUP_SUBTYPE_DISPERSED))
+        pl.when(tandem)
+        .then(pl.when(inv).then(pl.lit(DUP_SUBTYPE_TANDEM_INV)).otherwise(pl.lit(DUP_SUBTYPE_TANDEM)))
+        .otherwise(pl.when(inv).then(pl.lit(DUP_SUBTYPE_INV)).otherwise(pl.lit(DUP_SUBTYPE_DISPERSED)))
         .cast(pl.String)
     )
 

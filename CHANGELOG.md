@@ -310,6 +310,13 @@ https://common-changelog.org/
   alignment file `align_tables` reads as latin-1 (`Bio.bgzf.BgzfWriter`), so characters outside latin-1 failed the
   job and others could not be read back as UTF-8. Alignment files and headers (`align_headers.gz`) are now written and
   read as UTF-8 (`pav3.io.BGZFWriterIO`, which now takes a compression level).
+- Integration (`call_integrate_sources`) could fail on complex variants with a Polars `ShapeError` ("cannot evaluate
+  two Series of different lengths" or "unable to add a column of length 0 to a DataFrame of height 1"), depending on
+  the calls and the number of Polars threads. The duplication subtype expression (`pav3.call.expr.dup_subtype_expr`)
+  applied `fill_null` to its arguments and used each twice, and CPX-derived duplications pass it a literal. Polars
+  1.42.1 factors a function of literals used more than once in a projection into a temporary column of the wrong
+  length when the frame has more than one chunk. The expression now uses its arguments without functions applied, and
+  subtypes are unchanged (CPX-derived variants of HG00733 are identical).
 - Intra-alignment inversions are called on untrimmed alignment records but were never filtered by alignment trimming
   (`TRIMQRY`, `TRIMREF`), so redundant records could each give a passing call for the same inversion. An inversion is
   now filtered if trimming removed the query base at the center of the inverted region, so when two records call the
