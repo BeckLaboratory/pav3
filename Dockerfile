@@ -67,12 +67,44 @@ RUN set -eux; \
 
 
 ###############################################################################
-# Stage 2 - runtime image.
+# Stage 2 - build wheels for PAV3 and every Python dependency.
+#
+# mappy has no Linux wheels on PyPI (source distribution only), so it is
+# compiled here with gcc and zlib headers. Dependencies with prebuilt wheels
+# are downloaded as-is. The compiler stays in this throwaway stage and never
+# reaches the runtime image.
+###############################################################################
+FROM python:${PYTHON_VERSION}-slim AS pav3_wheels
+
+# Set by files/container/build_docker (the recommended entry point). When
+# empty, the newest wheel in dist/ is used instead.
+ARG PAV_VERSION
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends gcc libc6-dev zlib1g-dev; \
+    rm -rf /var/lib/apt/lists/*
+
+# Resolve PAV3 and its dependencies (including agglovar) from PyPI and write a
+# wheel for each to /wheels. When PAV_VERSION is given that exact PAV3 wheel is
+# used; otherwise the newest wheel in dist/ is selected by version sort.
+RUN --mount=type=bind,source=dist,target=/dist \
+    set -eux; \
+    if [ -n "${PAV_VERSION}" ]; then \
+        wheel="/dist/pav3-${PAV_VERSION}-py3-none-any.whl"; \
+    else \
+        wheel="$(ls /dist/pav3-*.whl | sort -V | tail -n1)"; \
+    fi; \
+    echo "Building wheels for ${wheel}"; \
+    pip wheel --no-cache-dir --wheel-dir /wheels "$wheel"
+
+
+###############################################################################
+# Stage 3 - runtime image.
 ###############################################################################
 FROM python:${PYTHON_VERSION}-slim AS pav3
 
-# Set by files/docker/build (the recommended entry point). When empty, the
-# newest wheel in dist/ is installed instead.
+# Set by files/container/build_docker; used for the image version label.
 ARG PAV_VERSION
 
 LABEL org.opencontainers.image.title="PAV3" \
@@ -85,21 +117,14 @@ LABEL org.opencontainers.image.title="PAV3" \
 COPY --from=pav3_tools /tools/bin/ /opt/pav/bin/
 ENV PATH="/opt/pav/bin:${PATH}"
 
-# Install the locally-built PAV3 wheel. pip resolves every Python dependency
-# (including agglovar) from PyPI. When PAV_VERSION is given that exact wheel is
-# installed; otherwise the newest wheel in dist/ is selected by version sort.
+# Install PAV3 from the wheels built in stage 2. --no-index keeps pip off PyPI,
+# so nothing is re-resolved or compiled here (there is no compiler).
 #
-# The bind mount reads dist/ straight from the build context, so the wheels are
-# never baked into an image layer.
-RUN --mount=type=bind,source=dist,target=/dist \
+# The bind mount reads the wheels straight from stage 2, so they are never
+# baked into an image layer.
+RUN --mount=type=bind,from=pav3_wheels,source=/wheels,target=/wheels \
     set -eux; \
-    if [ -n "${PAV_VERSION}" ]; then \
-        wheel="/dist/pav3-${PAV_VERSION}-py3-none-any.whl"; \
-    else \
-        wheel="$(ls /dist/pav3-*.whl | sort -V | tail -n1)"; \
-    fi; \
-    echo "Installing ${wheel}"; \
-    pip install --no-cache-dir "$wheel"; \
+    pip install --no-cache-dir --no-index --find-links /wheels pav3; \
     pav3 --version
 
 # Container-friendly writable cache/config locations. Lets the image run as an
